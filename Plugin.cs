@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,7 +29,7 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid =
         "renegadex.silverpine.dynamicnpcrelationships";
     public const string PluginName = "Dynamic NPC Relationships";
-    public const string PluginVersion = "1.17.1";
+    public const string PluginVersion = "1.18.0";
 
     internal static Plugin Instance = null!;
     internal static ManualLogSource Log = null!;
@@ -82,6 +83,7 @@ public sealed class Plugin : BaseUnityPlugin
     private ConfigEntry<int> sharedConversationGainSetting = null!;
     private ConfigEntry<int> sharedConversationLossSetting = null!;
     private ConfigEntry<int> rumorGainSetting = null!;
+    private ConfigEntry<bool> allowCrossFactionRumorsSetting = null!;
     private ConfigEntry<int> dailyScoreDecreaseSetting = null!;
     private ConfigEntry<int> minimumScoreSetting = null!;
     private ConfigEntry<int> maximumScoreSetting = null!;
@@ -112,6 +114,8 @@ public sealed class Plugin : BaseUnityPlugin
     private int sharedConversationLoss =>
         Math.Max(0, sharedConversationLossSetting.Value);
     private int rumorGain => Math.Max(0, rumorGainSetting.Value);
+    private bool allowCrossFactionRumors =>
+        allowCrossFactionRumorsSetting.Value;
     private int dailyScoreDecrease =>
         Math.Max(0, dailyScoreDecreaseSetting.Value);
     private int MinimumScore => Math.Min(
@@ -205,6 +209,12 @@ public sealed class Plugin : BaseUnityPlugin
             "Scoring", "RumorExchangeGain", 2,
             "Score earned when one eligible NPC successfully delivers a rumor "
             + "to another.");
+        allowCrossFactionRumorsSetting = Config.Bind(
+            "Rumors", "AllowCrossFactionRumors", false,
+            "Allow newly generated NPC rumors to target NPCs from another "
+            + "faction. This override works independently of the global and "
+            + "save-wide Dynamic Relationships switches. Disabled preserves "
+            + "Silverpine's normal same-faction rule.");
         dailyScoreDecreaseSetting = Config.Bind(
             "Scoring", "DailyScoreDecrease", 1,
             "Score lost after an in-game day without a shared conversation. "
@@ -1641,6 +1651,30 @@ public sealed class Plugin : BaseUnityPlugin
             countsAsDailyContact: true,
             allowZeroDelta: true);
     }
+
+    public static bool IsCrossFactionRumorBypassEnabled() =>
+        !ReferenceEquals(Instance, null)
+        && Instance.allowCrossFactionRumors;
+
+    public static bool SetCrossFactionRumorBypassEnabled(bool enabled)
+    {
+        if (ReferenceEquals(Instance, null))
+            return false;
+        if (Instance.allowCrossFactionRumorsSetting.Value == enabled)
+            return true;
+
+        Instance.allowCrossFactionRumorsSetting.Value = enabled;
+        Instance.Config.Save();
+        Log.LogInfo(
+            "Cross-faction rumor targeting "
+            + (enabled ? "enabled." : "disabled."));
+        return true;
+    }
+
+    internal static bool AreRumorFactionsCompatible(
+        Faction targetFaction,
+        Faction sourceFaction) =>
+        targetFaction == sourceFaction || IsCrossFactionRumorBypassEnabled();
 
     /// <summary>
     /// Public integration point for other plugins. Positive or negative deltas
@@ -4712,6 +4746,96 @@ internal static class MultiNpcConversationPatch
             return;
         }
         Plugin.Instance.RecordSharedConversation(participants);
+    }
+}
+
+[HarmonyPatch]
+internal static class CrossFactionRumorGenerationPatch
+{
+    private const string DifferentFactionLogPrefix =
+        "GenerateRumor: Not sharing rumor with NPC of different faction: ";
+
+    private static readonly FieldInfo FactionField =
+        AccessTools.Field(typeof(NeuralNPC), nameof(NeuralNPC.faction));
+    private static readonly MethodInfo CompatibilityMethod =
+        AccessTools.Method(
+            typeof(Plugin),
+            nameof(Plugin.AreRumorFactionsCompatible));
+
+    private static MethodBase TargetMethod()
+    {
+        MethodInfo generateRumor = AccessTools.Method(
+            typeof(NeuralNPC),
+            nameof(NeuralNPC.GenerateRumor));
+        AsyncStateMachineAttribute? stateMachine =
+            generateRumor.GetCustomAttribute<AsyncStateMachineAttribute>();
+        if (stateMachine == null)
+        {
+            throw new MissingMethodException(
+                "Could not find NeuralNPC.GenerateRumor's async state machine.");
+        }
+
+        return AccessTools.Method(stateMachine.StateMachineType, "MoveNext")
+            ?? throw new MissingMethodException(
+                "Could not find NeuralNPC.GenerateRumor.MoveNext.");
+    }
+
+    private static IEnumerable<CodeInstruction> Transpiler(
+        IEnumerable<CodeInstruction> instructions)
+    {
+        List<CodeInstruction> codes = instructions.ToList();
+        int patched = 0;
+
+        for (int index = 0; index < codes.Count; index++)
+        {
+            CodeInstruction instruction = codes[index];
+            bool isEqualityBranch = instruction.opcode == OpCodes.Beq
+                || instruction.opcode == OpCodes.Beq_S;
+            bool isFactionComparison = index >= 3
+                && Equals(codes[index - 1].operand, FactionField)
+                && Equals(codes[index - 3].operand, FactionField);
+            bool hasExpectedRejectionMessage = index + 1 < codes.Count
+                && codes[index + 1].opcode == OpCodes.Ldstr
+                && Equals(
+                    codes[index + 1].operand,
+                    DifferentFactionLogPrefix);
+
+            if (!isEqualityBranch
+                || !isFactionComparison
+                || !hasExpectedRejectionMessage)
+            {
+                yield return instruction;
+                continue;
+            }
+
+            if (patched != 0)
+            {
+                throw new InvalidOperationException(
+                    "Found more than one rumor faction check.");
+            }
+
+            CodeInstruction compatibilityCall = new(
+                OpCodes.Call,
+                CompatibilityMethod);
+            compatibilityCall.labels.AddRange(instruction.labels);
+            compatibilityCall.blocks.AddRange(instruction.blocks);
+            instruction.labels.Clear();
+            instruction.blocks.Clear();
+
+            yield return compatibilityCall;
+            instruction.opcode = OpCodes.Brtrue;
+            yield return instruction;
+            patched++;
+        }
+
+        if (patched != 1)
+        {
+            throw new InvalidOperationException(
+                "Could not locate Silverpine's rumor faction check.");
+        }
+
+        Plugin.Log.LogInfo(
+            "Installed the configurable cross-faction rumor check.");
     }
 }
 

@@ -2,6 +2,16 @@
 
 Developed by saelac with assistance from ChatGPT.
 
+## 1.18.0
+
+- Added the `Rumors.AllowCrossFactionRumors` BepInEx setting. It defaults off
+  and conditionally bypasses Silverpine's faction filter for newly generated
+  rumor recipients independently of the relationship-progression switches.
+- Added a live button backed by that same CFG value to Runtime NPC Editor's
+  existing Dynamic tab. No separate settings page is created.
+- Confirmed that Acacia has no separate name-specific rumor filter; she follows
+  the same configurable faction rule as other NPCs.
+
 ## 1.17.1
 
 - Rebuilt against Modding Tools Menu 1.9.1 and its new

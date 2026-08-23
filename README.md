@@ -7,7 +7,7 @@ develop persistent relationships from their actual interactions.
 
 **Development assistance:** ChatGPT
 
-**Current version:** 1.17.1
+**Current version:** 1.18.0
 
 The plugin has a hard dependency on **Modding Tools Menu 1.9.1 or later**, using
 the BepInEx identity `Saelac.Silverpine.ModdingTools`. It compiles against
@@ -99,6 +99,12 @@ so custom slot reassignment does not move relationship data to the wrong NPC.
   gain or loss of zero remains zero while the conversation still counts.
 - A successfully delivered NPC rumor adds `RumorExchangeGain` and counts as
   daily contact even when that configured gain is zero.
+- Silverpine normally removes rumor recipients from a different faction. Set
+  `Rumors.AllowCrossFactionRumors` to `true` to let newly generated rumors keep
+  cross-faction recipients. The override operates independently of both the
+  global and save-wide Dynamic Relationships switches. It defaults to `false`,
+  applies to Acacia in the same way as every other NPC, and does not rewrite
+  recipient lists for rumors that were already generated.
 - At each in-game day boundary, Enemy, Stranger, Acquaintance, and Friend pairs lose
   `DailyScoreDecrease` for each completed day in which they shared neither a
   conversation nor a successfully delivered rumor. This decrease stops at the
@@ -246,7 +252,8 @@ Configuration is generated through BepInEx at:
 `BepInEx/config/renegadex.silverpine.dynamicnpcrelationships.cfg`
 
 It exposes the global master enabled flag; minimum and maximum scores; positive and negative
-conversation changes; rumor gain; daily decrease; Married negative-loss cap;
+conversation changes; rumor gain; optional cross-faction rumor targeting;
+daily decrease; Married negative-loss cap;
 Enemy, Stranger, and Acquaintance thresholds; the loaded-Friend starting
 buffer; all promotion and retention scores; the approved-promotion buffer; the
 denied-review increment; the directional romantic-rejection count that
@@ -255,6 +262,12 @@ Friend/Lover query behavior; Lover and Marriage enablement; and verbose logging.
 BepInEx owns parsing, persistence, and updates for these settings. Dynamic
 Relationships does not use a separate settings JSON file; Newtonsoft.Json
 remains reserved for the save-scoped relationship database below.
+
+Runtime NPC Editor's **Dynamic** tab provides a **Cross-Faction Rumors** button
+that changes `Rumors.AllowCrossFactionRumors` immediately; there is no separate
+settings page or UI copy of the value. The button remains usable when dynamic
+relationship progression is disabled globally or for the current save, and
+changing it does not create or dirty a save-specific relationship JSON.
 
 Relationship data is scoped to Silverpine's internal run ID and stored as one
 file per run under:
@@ -324,7 +337,8 @@ Friend/Lover promotions are enabled.
 
 The plugin exposes a small public bridge used by Runtime NPC Editor. When this
 plugin is detected, the editor adds a dedicated **Dynamic** tab with a
-save-wide on/off control. New runs show the system as off and create no
+save-wide on/off control and the independent global cross-faction rumor toggle.
+New runs show relationship progression as off and create no
 relationship JSON until this control is enabled. The remainder of the tab displays the
 managed stage, score, next review threshold, direct interaction count,
 configured Friend/Lover/Married promotion and retention thresholds, and suspension
