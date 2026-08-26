@@ -2,6 +2,14 @@
 
 Developed by saelac with assistance from ChatGPT.
 
+## 1.19.0
+
+- Moved cross-faction rumor targeting and its BepInEx setting into the
+  standalone Custom Rumors plugin.
+- Dynamic NPC Relationships continues to award `RumorExchangeGain` for
+  successful rumor deliveries, but no longer patches rumor generation or owns
+  rumor-system configuration.
+
 ## 1.18.0
 
 - Added the `Rumors.AllowCrossFactionRumors` BepInEx setting. It defaults off
