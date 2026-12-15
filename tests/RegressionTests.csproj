@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GameRoot Condition="'$(GameRoot)' == ''">../../..</GameRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../RelationshipRules.cs" Link="RelationshipRules.cs" />
+    <Compile Include="../RelationshipData.cs" Link="RelationshipData.cs" />
+    <Compile Include="../AtomicJsonFile.cs" Link="AtomicJsonFile.cs" />
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(GameRoot)/BepInEx/plugins/ModdingTools/Newtonsoft.Json.dll</HintPath>
+    </Reference>
+    <Reference Include="Mono.Cecil">
+      <HintPath>$(GameRoot)/BepInEx/core/Mono.Cecil.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

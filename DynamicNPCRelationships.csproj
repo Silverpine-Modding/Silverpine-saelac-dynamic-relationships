@@ -6,7 +6,7 @@
     <Authors>saelac; ChatGPT</Authors>
     <Company>saelac</Company>
     <Copyright>Copyright (c) 2026 saelac</Copyright>
-    <Version>1.19.0</Version>
+    <Version>1.19.1</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
@@ -30,6 +30,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
     <PackageReference Include="BepInEx.Analyzers" Version="1.*" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Core" Version="5.*" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3">

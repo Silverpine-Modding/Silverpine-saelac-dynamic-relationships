@@ -2,6 +2,46 @@
 
 Developed by saelac with assistance from ChatGPT.
 
+## 1.19.1
+
+- Recover orphaned per-run backups and validate legacy data before accepting
+  it over a backup; disable persistence if neither legacy copy is readable.
+- Limit sentiment assessment to a deep snapshot of the completed conversation;
+  retain that snapshot for queued promotion reviews.
+- Keep nonterminal promotion thresholds reachable at the score cap and repair
+  legacy unreachable thresholds. Use overflow-safe score/retry arithmetic.
+- Honor the configured Acquaintance baseline in every enrollment path and
+  clamp initial and post-divorce scores to the configured bounds.
+- Correct the native full-prompt wording for managed Enemies without changing
+  unrelated authored Stranger relationships.
+- Stop queued queries when disabled and give asynchronous requests explicit
+  ownership so stale callbacks cannot clear newer queue locks after a reload.
+- Validate multi-step proposal context before further queries; prevent
+  overlapping proposal presentations and check only active participant pairs.
+- Guard NPC-to-player proposal hooks and dialog continuation against save and
+  conversation replacement; fix the proposer's pronoun in proposal generation.
+- Include character context and the exact rejected proposal exchange in the
+  permanent romantic-viability review.
+- Suppress public relationship lore while a pair is externally controlled;
+  invalidate pending assessments when editor control changes, including while
+  the dynamic system is disabled.
+- Cache NPC, pair, default-policy, and public-knowledge lookups; reconcile
+  defaults on roster changes, scan daily decay once per day, and avoid repeated
+  native relationship restoration while disabled.
+- Process completed-day decay before recording today's contact and freeze the
+  decay clock immediately on re-enable.
+- Back off failed word-cloud generation (5–300 seconds) without starving other
+  entries. Use a private RNG for lore ordering, not the gameplay RNG.
+- Preserve NPC-wide exclusions for future custom NPCs in new policy snapshots.
+- Normalize duplicate/null save entries and canonical pair ordering while
+  preserving directional titles and rejection counts; repair legacy empty
+  initialization records.
+- Preserve the good backup after recovery, retain unreadable primary inputs,
+  protect unrecoverable files from overwrite, prefer the newest duplicate run
+  file, and fail closed if relationship storage cannot be read.
+- Add a local regression runner covering core rules, persistence, API
+  compatibility, and game patch targets. No additional runtime dependencies.
+
 ## 1.19.0
 
 - Moved cross-faction rumor targeting and its BepInEx setting into the

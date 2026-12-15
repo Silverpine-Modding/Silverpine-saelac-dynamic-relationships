@@ -28,7 +28,7 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid =
         "renegadex.silverpine.dynamicnpcrelationships";
     public const string PluginName = "Dynamic NPC Relationships";
-    public const string PluginVersion = "1.19.0";
+    public const string PluginVersion = "1.19.1";
 
     internal static Plugin Instance = null!;
     internal static ManualLogSource Log = null!;
@@ -54,6 +54,8 @@ public sealed class Plugin : BaseUnityPlugin
 
     private readonly HashSet<string> promotionQueries = new();
     private readonly HashSet<string> conversationReadyPromotions = new();
+    private readonly Dictionary<string, List<NeuralNPC.DialogElement>>
+        promotionConversationContexts = new(StringComparer.Ordinal);
     private readonly Queue<ConversationAssessmentRequest>
         conversationAssessments = new();
     private readonly HashSet<string> dirtyRunIds =
@@ -68,9 +70,30 @@ public sealed class Plugin : BaseUnityPlugin
     private string currentRunId = "";
     private Harmony harmony = null!;
     private float nextManagedUpdate;
-    private bool promotionQueryInProgress;
-    private bool conversationAssessmentInProgress;
-    private bool generatingWorldKnowledgeWordCloud;
+    private readonly AsyncWorkGate promotionWork = new();
+    private readonly AsyncWorkGate conversationWork = new();
+    private readonly AsyncWorkGate knowledgeWork = new();
+    private object workGeneration = new();
+    private object saveGeneration = new();
+    private bool promotionQueryInProgress => promotionWork.IsBusy;
+    private bool conversationAssessmentInProgress => conversationWork.IsBusy;
+    private bool generatingWorldKnowledgeWordCloud => knowledgeWork.IsBusy;
+    private readonly Dictionary<string, PairRelationshipData> pairsById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<PairRelationshipData>> pairsByNpc = new(StringComparer.Ordinal);
+    private readonly HashSet<string> disabledPairIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> disabledNpcIds = new(StringComparer.Ordinal);
+    private readonly HashSet<PairRelationshipData> knowledgePairs = new();
+    private readonly System.Random knowledgeRandom = new();
+    private SaveRelationshipData? indexedSave;
+    private List<PairRelationshipData>? indexedPairList;
+    private int indexedPairCount = -1;
+    private readonly Dictionary<string, NeuralNPC> npcsById = new(StringComparer.Ordinal);
+    private object? indexedNpcRegistry;
+    private int indexedNpcCount = -1;
+    private bool npcIndexDirty = true;
+    private bool defaultRosterDirty = true;
+    private bool originalRelationshipsRestored;
+    private int lastProcessedDay = int.MinValue;
     private bool bypassPendingMarriageProposal;
     private MarriageProposalDialogContext? activeMarriageProposalDialog;
     private string initializingRosterRunId = "";
@@ -78,6 +101,10 @@ public sealed class Plugin : BaseUnityPlugin
     private int stableInitializingRosterChecks;
     private bool npcReconciliationPending = true;
     private bool legacyArchiveBlocked;
+    private bool defaultSettingsWritable = true;
+    private bool defaultsRecoveredFromBackup;
+    private bool persistenceUnavailable;
+    private readonly HashSet<string> unreadableRunPaths = new(StringComparer.OrdinalIgnoreCase);
     private ConfigEntry<bool> pluginEnabledSetting = null!;
     private ConfigEntry<int> sharedConversationGainSetting = null!;
     private ConfigEntry<int> sharedConversationLossSetting = null!;
@@ -106,7 +133,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private bool globallyEnabled => pluginEnabledSetting.Value;
     private bool pluginEnabled =>
-        globallyEnabled && currentSave?.enabled == true;
+        !persistenceUnavailable && globallyEnabled && currentSave?.enabled == true;
     private int sharedConversationGain =>
         Math.Max(0, sharedConversationGainSetting.Value);
     private int sharedConversationLoss =>
@@ -288,8 +315,13 @@ public sealed class Plugin : BaseUnityPlugin
     private void OnPluginEnabledSettingChanged(object sender, EventArgs args)
     {
         RefreshSaveIdentity();
+        InvalidateRuntimeQueries(resumeDialog: true);
+        lastProcessedDay = int.MinValue;
         if (pluginEnabled)
+        {
+            FreezeDailyDecreaseClock();
             RefreshAndApplyRelationships();
+        }
         else
         {
             RestoreOriginalRelationshipsForDisable();
@@ -317,21 +349,59 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void ReloadDatabaseAfterGameLoad()
     {
+        saveGeneration = new object();
         LoadDatabase();
         dirtyRunIds.Clear();
         currentSave = null;
         currentRunId = "";
-        promotionQueries.Clear();
-        conversationReadyPromotions.Clear();
-        conversationAssessments.Clear();
-        attemptedMarriageProposalSessions.Clear();
-        activeMarriageProposalDialog = null;
-        bypassPendingMarriageProposal = false;
+        InvalidateRuntimeQueries();
+        InvalidateLookupCaches();
         initializingRosterRunId = "";
         initializingRosterCount = -1;
         stableInitializingRosterChecks = 0;
         npcReconciliationPending = true;
-        promotionQueryInProgress = false;
+    }
+
+    private void InvalidateRuntimeQueries(bool resumeDialog = false)
+    {
+        MarriageProposalDialogContext? previousDialog = activeMarriageProposalDialog;
+        workGeneration = new object();
+        promotionWork.Reset();
+        conversationWork.Reset();
+        knowledgeWork.Reset();
+        promotionQueries.Clear();
+        conversationReadyPromotions.Clear();
+        promotionConversationContexts.Clear();
+        conversationAssessments.Clear();
+        attemptedMarriageProposalSessions.Clear();
+        activeMarriageProposalDialog = null;
+        bypassPendingMarriageProposal = false;
+        if (resumeDialog && previousDialog != null && IsProposalDialogActive(previousDialog))
+        {
+            if (previousDialog.PresentationStarted)
+                activeMarriageProposalDialog = previousDialog;
+            else
+                ResumeNativeMultiDialog(previousDialog);
+        }
+    }
+
+    private void InvalidateLookupCaches()
+    {
+        indexedSave = null;
+        indexedPairList = null;
+        indexedPairCount = -1;
+        pairsById.Clear();
+        pairsByNpc.Clear();
+        disabledPairIds.Clear();
+        disabledNpcIds.Clear();
+        knowledgePairs.Clear();
+        indexedNpcRegistry = null;
+        indexedNpcCount = -1;
+        npcsById.Clear();
+        npcIndexDirty = true;
+        defaultRosterDirty = true;
+        originalRelationshipsRestored = false;
+        lastProcessedDay = int.MinValue;
     }
 
     internal void RunManagedUpdate()
@@ -360,6 +430,8 @@ public sealed class Plugin : BaseUnityPlugin
         if (npcReconciliationPending)
             ReconcileNewNpcRelationshipsIfNeeded();
         ApplyDailyScoreDecrease();
+        TryStartNextConversationAssessment();
+        TryQueueNextPromotion();
         _ = GenerateNextWorldKnowledgeWordCloudAsync();
     }
 
@@ -376,6 +448,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         InitializeStartingRelationshipsIfNeeded();
+        originalRelationshipsRestored = false;
         bool saveChanged = false;
         foreach (PairRelationshipData pair in currentSave.pairs)
         {
@@ -388,7 +461,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 saveChanged = true;
             }
-            if (pair.stage == DynamicRelationshipStage.Married
+            if (!pair.suspended && pair.stage == DynamicRelationshipStage.Married
                 && pair.worldKnowledgeState
                     != WorldRelationshipKnowledgeState.Married
                 && TryResolvePair(
@@ -413,12 +486,10 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
-        int rosterCount = NeuralNPC.neuralNPCs.Values
-            .Where(npc => npc != null)
-            .Select(GetNpcStorageKey)
-            .Where(key => !string.IsNullOrWhiteSpace(key))
-            .Distinct(StringComparer.Ordinal)
-            .Count();
+        EnsureNpcIndex();
+        int rosterCount = npcsById.Count;
+        if (rosterCount == 0)
+            return;
         if (!string.Equals(
                 initializingRosterRunId,
                 currentRunId,
@@ -434,12 +505,8 @@ public sealed class Plugin : BaseUnityPlugin
         if (stableInitializingRosterChecks < 3)
             return;
 
-        NeuralNPC[] npcs = NeuralNPC.neuralNPCs.Values
-            .Where(npc => npc != null)
-            .GroupBy(GetNpcStorageKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .OrderBy(GetNpcStorageKey, StringComparer.Ordinal)
-            .ToArray();
+        NeuralNPC[] npcs = npcsById.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => entry.Value).ToArray();
         int added = 0;
         for (int firstIndex = 0; firstIndex < npcs.Length - 1; firstIndex++)
         {
@@ -456,7 +523,7 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     continue;
                 }
-                currentSave.pairs.Add(pair);
+                RegisterPair(pair);
                 ApplyManagedPairUnchecked(first, second, pair);
                 added++;
             }
@@ -499,12 +566,9 @@ public sealed class Plugin : BaseUnityPlugin
             changed = true;
         }
 
-        NeuralNPC[] allCurrentNpcs = NeuralNPC.neuralNPCs.Values
-            .Where(npc => npc != null)
-            .GroupBy(GetNpcStorageKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .OrderBy(GetNpcStorageKey, StringComparer.Ordinal)
-            .ToArray();
+        EnsureNpcIndex();
+        NeuralNPC[] allCurrentNpcs = npcsById.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => entry.Value).ToArray();
         HashSet<string> initializedIds = new(
             currentSave.initializedNpcIds,
             StringComparer.Ordinal);
@@ -546,7 +610,7 @@ public sealed class Plugin : BaseUnityPlugin
                     continue;
                 }
 
-                currentSave.pairs.Add(pair);
+                RegisterPair(pair);
                 ApplyManagedPairUnchecked(first, second, pair);
                 addedPairs++;
             }
@@ -567,6 +631,11 @@ public sealed class Plugin : BaseUnityPlugin
     internal void NotifyNpcRosterChanged()
     {
         npcReconciliationPending = true;
+        npcIndexDirty = true;
+        defaultRosterDirty = true;
+        originalRelationshipsRestored = false;
+        stableInitializingRosterChecks = 0;
+        initializingRosterCount = -1;
     }
 
     private bool TryCreateLoadedStartingPair(
@@ -659,7 +728,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (!pluginEnabled)
             return;
         RefreshSaveIdentity();
-        if (currentSave == null
+        if (!pluginEnabled || currentSave == null
             || NeuralNPC.neuralNPCs == null
             || !NeuralNPC.neuralNPCs.TryGetValue(
                 npcName, out NeuralNPC receivingNpc)
@@ -667,14 +736,15 @@ public sealed class Plugin : BaseUnityPlugin
             || receivingNpc.faction != Faction.Silverpine)
             return;
 
-        List<PairRelationshipData> available = currentSave.pairs
-            .Where(pair => pair.worldKnowledgeState
+        EnsurePairIndex();
+        List<PairRelationshipData> available = knowledgePairs
+            .Where(pair => !pair.suspended && pair.worldKnowledgeState
                     != WorldRelationshipKnowledgeState.None
                 && !pair.worldKnowledgeWordCloudDirty
                 && HasWorldKnowledgeWordCloud(pair))
-            .OrderBy(_ => Guid.NewGuid())
             .OrderByDescending(pair => GetWorldKnowledgeRelevance(
                 pair, deepHaystack, shallowHaystack))
+            .ThenBy(_ => knowledgeRandom.Next())
             .Take(2)
             .ToList();
         foreach (PairRelationshipData pair in available)
@@ -692,12 +762,14 @@ public sealed class Plugin : BaseUnityPlugin
 
     private async Task GenerateNextWorldKnowledgeWordCloudAsync()
     {
-        if (generatingWorldKnowledgeWordCloud || currentSave == null)
+        if (!pluginEnabled || generatingWorldKnowledgeWordCloud || currentSave == null)
             return;
-        PairRelationshipData? pair = currentSave.pairs.FirstOrDefault(
-            candidate => candidate.worldKnowledgeState
+        EnsurePairIndex();
+        PairRelationshipData? pair = knowledgePairs.FirstOrDefault(
+            candidate => !candidate.suspended && candidate.worldKnowledgeState
                     != WorldRelationshipKnowledgeState.None
-                && candidate.worldKnowledgeWordCloudDirty);
+                && candidate.worldKnowledgeWordCloudDirty
+                && candidate.RuntimeKnowledgeRetryAt <= Time.unscaledTime);
         if (pair == null || InferenceServerSetupHandler.Instance == null)
             return;
 
@@ -707,7 +779,8 @@ public sealed class Plugin : BaseUnityPlugin
         string generationRunId = currentRunId;
         WorldRelationshipKnowledgeState generationState =
             pair.worldKnowledgeState;
-        generatingWorldKnowledgeWordCloud = true;
+        object generation = workGeneration;
+        object work = knowledgeWork.Begin();
         try
         {
             string firstName = pair.firstDisplayName;
@@ -722,11 +795,11 @@ public sealed class Plugin : BaseUnityPlugin
                             word, secondName,
                             StringComparison.OrdinalIgnoreCase));
             RefreshSaveIdentity();
-            if (!pluginEnabled
+            if (!ReferenceEquals(generation, workGeneration) || !pluginEnabled
                 || !string.Equals(
                     currentRunId, generationRunId, StringComparison.Ordinal)
                 || currentSave == null
-                || !currentSave.pairs.Contains(pair)
+                || !IsCurrentPair(pair) || pair.suspended
                 || pair.worldKnowledgeState != generationState
                 || !pair.worldKnowledgeWordCloudDirty
                 || !string.Equals(
@@ -742,7 +815,11 @@ public sealed class Plugin : BaseUnityPlugin
             pair.worldKnowledgeVerbs = cloud.verbs.ToList();
             pair.worldKnowledgeAdjectives = cloud.adjectives.ToList();
             pair.worldKnowledgeKeywords = cloud.keywords.ToList();
+            if (!HasWorldKnowledgeWordCloud(pair))
+                throw new InvalidOperationException("The model returned an empty word cloud.");
             pair.worldKnowledgeWordCloudDirty = false;
+            pair.RuntimeKnowledgeFailures = 0;
+            pair.RuntimeKnowledgeRetryAt = 0;
             SaveDatabase();
             Log.LogInfo(
                 $"Generated and cached public {pair.worldKnowledgeState} "
@@ -750,6 +827,12 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception exception)
         {
+            if (ReferenceEquals(generation, workGeneration) && IsCurrentPair(pair))
+            {
+                pair.RuntimeKnowledgeFailures = RelationshipRules.IncrementCount(pair.RuntimeKnowledgeFailures);
+                pair.RuntimeKnowledgeRetryAt = Time.unscaledTime
+                    + RelationshipRules.RetryDelay(pair.RuntimeKnowledgeFailures);
+            }
             Log.LogWarning(
                 $"World knowledge word-cloud generation for "
                 + $"{pair.firstDisplayName} / {pair.secondDisplayName} "
@@ -757,7 +840,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         finally
         {
-            generatingWorldKnowledgeWordCloud = false;
+            knowledgeWork.Complete(work);
         }
     }
 
@@ -800,7 +883,7 @@ public sealed class Plugin : BaseUnityPlugin
                 defaultSettings =
                     JsonConvert.DeserializeObject<DefaultRelationshipSettings>(
                         File.ReadAllText(DefaultSettingsPath))
-                    ?? new DefaultRelationshipSettings();
+                    ?? throw new InvalidDataException("The default policy is null.");
                 defaultSettings.Normalize();
             }
             else
@@ -813,19 +896,27 @@ public sealed class Plugin : BaseUnityPlugin
         {
             Logger.LogError(
                 "Could not load default relationship settings: " + exception);
+            if (exception is NotSupportedException)
+            {
+                defaultSettings = new DefaultRelationshipSettings();
+                defaultSettingsWritable = false;
+                return;
+            }
             string backupPath = DefaultSettingsPath + ".bak";
             try
             {
                 if (!File.Exists(backupPath))
                 {
                     defaultSettings = new DefaultRelationshipSettings();
+                    defaultSettingsWritable = false;
                     return;
                 }
                 defaultSettings =
                     JsonConvert.DeserializeObject<DefaultRelationshipSettings>(
                         File.ReadAllText(backupPath))
-                    ?? new DefaultRelationshipSettings();
+                    ?? throw new InvalidDataException("The default policy backup is null.");
                 defaultSettings.Normalize();
+                defaultsRecoveredFromBackup = true;
                 Logger.LogWarning(
                     "Recovered default relationship settings from the backup "
                     + "file.");
@@ -833,6 +924,7 @@ public sealed class Plugin : BaseUnityPlugin
             catch (Exception backupException)
             {
                 defaultSettings = new DefaultRelationshipSettings();
+                defaultSettingsWritable = false;
                 Logger.LogError(
                     "Could not recover the default relationship settings "
                     + "backup; using all-enabled defaults for this session: "
@@ -846,18 +938,20 @@ public sealed class Plugin : BaseUnityPlugin
         if (NeuralNPC.neuralNPCs == null)
             return;
 
+        EnsureNpcIndex();
+        if (!defaultRosterDirty)
+            return;
+        defaultRosterDirty = false;
+        Dictionary<string, DefaultNpcRelationshipSettings> defaultsById =
+            defaultSettings.npcs.ToDictionary(entry => entry.id, StringComparer.Ordinal);
+
         bool changed = false;
-        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values
-                     .Where(candidate => candidate != null)
-                     .Distinct())
+        foreach (NeuralNPC npc in npcsById.Values)
         {
             string id = GetNpcStorageKey(npc);
             if (string.IsNullOrWhiteSpace(id))
                 continue;
-            DefaultNpcRelationshipSettings? entry =
-                defaultSettings.npcs.FirstOrDefault(candidate =>
-                    string.Equals(
-                        candidate.id, id, StringComparison.Ordinal));
+            defaultsById.TryGetValue(id, out DefaultNpcRelationshipSettings? entry);
             string displayName = npc.GetFinalName();
             if (entry == null)
             {
@@ -918,6 +1012,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         currentSave.playerName = playerName;
+        currentSave.RuntimeExpectedPath = "";
         return true;
     }
 
@@ -926,7 +1021,9 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (string.IsNullOrWhiteSpace(save.RuntimeSourcePath))
             return true;
-        string expectedPath = GetRunDataPath(save.runId, save.playerName);
+        if (save.RuntimeExpectedPath.Length == 0)
+            save.RuntimeExpectedPath = GetRunDataPath(save.runId, save.playerName);
+        string expectedPath = save.RuntimeExpectedPath;
         return !string.Equals(
             Path.GetFullPath(save.RuntimeSourcePath),
             Path.GetFullPath(expectedPath),
@@ -937,20 +1034,16 @@ public sealed class Plugin : BaseUnityPlugin
     {
         save.defaultPolicyApplied = true;
         save.disabledDynamicPairs.Clear();
-        for (int first = 0; first < defaultSettings.npcs.Count - 1; first++)
+        save.disabledDynamicNpcIds = defaultSettings.npcs
+            .Where(npc => !npc.dynamicRelationshipsEnabled).Select(npc => npc.id).ToList();
+        var canonicalIds = defaultSettings.npcs.ToLookup(npc => npc.id, npc => npc.id,
+            StringComparer.OrdinalIgnoreCase);
+        foreach (DefaultNpcRelationshipSettings npc in defaultSettings.npcs)
         {
-            DefaultNpcRelationshipSettings firstNpc =
-                defaultSettings.npcs[first];
-            for (int second = first + 1;
-                 second < defaultSettings.npcs.Count;
-                 second++)
+            foreach (string other in npc.disabledWith.Where(id => id != npc.id))
             {
-                DefaultNpcRelationshipSettings secondNpc =
-                    defaultSettings.npcs[second];
-                if (IsDefaultPairEnabled(firstNpc, secondNpc))
-                    continue;
-                save.disabledDynamicPairs.Add(
-                    CreatePairId(firstNpc.id, secondNpc.id));
+                foreach (string canonical in canonicalIds[other].DefaultIfEmpty(other))
+                    save.disabledDynamicPairs.Add(CreatePairId(npc.id, canonical));
             }
         }
         save.disabledDynamicPairs = save.disabledDynamicPairs
@@ -958,16 +1051,6 @@ public sealed class Plugin : BaseUnityPlugin
             .OrderBy(id => id, StringComparer.Ordinal)
             .ToList();
     }
-
-    private static bool IsDefaultPairEnabled(
-        DefaultNpcRelationshipSettings first,
-        DefaultNpcRelationshipSettings second) =>
-        first.dynamicRelationshipsEnabled
-        && second.dynamicRelationshipsEnabled
-        && !first.disabledWith.Contains(
-            second.id, StringComparer.OrdinalIgnoreCase)
-        && !second.disabledWith.Contains(
-            first.id, StringComparer.OrdinalIgnoreCase);
 
     private bool IsPairEnabledForCurrentSave(
         NeuralNPC first,
@@ -978,58 +1061,40 @@ public sealed class Plugin : BaseUnityPlugin
         return IsPairEnabledForSave(currentSave, first, second);
     }
 
-    private static bool IsPairEnabledForSave(
+    private bool IsPairEnabledForSave(
         SaveRelationshipData save,
         NeuralNPC first,
         NeuralNPC second)
     {
         string pairId = CreatePairId(
             GetNpcStorageKey(first), GetNpcStorageKey(second));
-        return !save.disabledDynamicPairs.Contains(
-            pairId, StringComparer.Ordinal);
+        if (ReferenceEquals(save, currentSave))
+        {
+            EnsurePairIndex();
+            return !disabledPairIds.Contains(pairId)
+                && !disabledNpcIds.Contains(GetNpcStorageKey(first))
+                && !disabledNpcIds.Contains(GetNpcStorageKey(second));
+        }
+        return !save.disabledDynamicPairs.Contains(pairId, StringComparer.Ordinal)
+            && !save.disabledDynamicNpcIds.Contains(GetNpcStorageKey(first), StringComparer.Ordinal)
+            && !save.disabledDynamicNpcIds.Contains(GetNpcStorageKey(second), StringComparer.Ordinal);
     }
 
     private void SaveDefaultSettings()
     {
-        string temporaryPath = DefaultSettingsPath + ".tmp";
+        if (!defaultSettingsWritable)
+            return;
         try
         {
-            string? directory = Path.GetDirectoryName(DefaultSettingsPath);
-            if (!string.IsNullOrEmpty(directory))
-                Directory.CreateDirectory(directory);
-            File.WriteAllText(
-                temporaryPath,
-                JsonConvert.SerializeObject(
-                    defaultSettings, Formatting.Indented));
-            if (File.Exists(DefaultSettingsPath))
-            {
-                File.Replace(
-                    temporaryPath,
-                    DefaultSettingsPath,
-                    DefaultSettingsPath + ".bak",
-                    ignoreMetadataErrors: true);
-            }
-            else
-            {
-                File.Move(temporaryPath, DefaultSettingsPath);
-            }
+            AtomicJsonFile.Write(DefaultSettingsPath,
+                JsonConvert.SerializeObject(defaultSettings, Formatting.Indented), defaultsRecoveredFromBackup);
+            defaultsRecoveredFromBackup = false;
         }
         catch (Exception exception)
         {
             Logger.LogError(
                 "Could not save default relationship settings: "
                 + exception);
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(temporaryPath))
-                    File.Delete(temporaryPath);
-            }
-            catch
-            {
-            }
         }
     }
 
@@ -1054,9 +1119,6 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (string.Equals(runId, currentRunId, StringComparison.Ordinal))
         {
-            currentSave = database.saves
-                .FirstOrDefault(save => string.Equals(
-                    save.runId, runId, StringComparison.Ordinal));
             if (currentSave != null)
             {
                 bool metadataChanged = UpdateActiveSavePlayerName();
@@ -1070,6 +1132,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         currentRunId = runId;
+        saveGeneration = new object();
         currentSave = database.saves.FirstOrDefault(
             save => string.Equals(save.runId, runId,
                 StringComparison.Ordinal));
@@ -1079,22 +1142,18 @@ public sealed class Plugin : BaseUnityPlugin
             if (metadataChanged || NeedsRecognizableRunPath(currentSave))
                 SaveDatabase();
         }
-        promotionQueries.Clear();
-        conversationReadyPromotions.Clear();
-        attemptedMarriageProposalSessions.Clear();
+        InvalidateRuntimeQueries();
+        InvalidateLookupCaches();
         npcReconciliationPending = true;
-        activeMarriageProposalDialog = null;
-        bypassPendingMarriageProposal = false;
         initializingRosterRunId = runId;
         initializingRosterCount = -1;
         stableInitializingRosterChecks = 0;
-        promotionQueryInProgress = false;
     }
 
     private bool SetCurrentSaveEnabled(bool enabled)
     {
         RefreshSaveIdentity();
-        if (string.IsNullOrWhiteSpace(currentRunId)
+        if (persistenceUnavailable || string.IsNullOrWhiteSpace(currentRunId)
             || NeuralNPC.neuralNPCs == null
             || NeuralNPC.neuralNPCs.Count == 0)
         {
@@ -1111,16 +1170,21 @@ public sealed class Plugin : BaseUnityPlugin
             }
             if (currentSave == null)
             {
+                if (!defaultSettingsWritable || unreadableRunPaths.Contains(
+                        Path.GetFullPath(GetRunDataPath(currentRunId, GetCurrentPlayerName()))))
+                {
+                    Log.LogError("Cannot enable this run until its unreadable relationship/default file is repaired.");
+                    return false;
+                }
                 currentSave = CreateNewSaveScope(currentRunId);
                 database.saves.Add(currentSave);
             }
+            lastProcessedDay = int.MinValue;
+            FreezeDailyDecreaseClock();
             currentSave.enabled = true;
             UpdateActiveSavePlayerName();
-            promotionQueries.Clear();
-            conversationReadyPromotions.Clear();
-            attemptedMarriageProposalSessions.Clear();
-            activeMarriageProposalDialog = null;
-            bypassPendingMarriageProposal = false;
+            InvalidateRuntimeQueries(resumeDialog: true);
+            InvalidateLookupCaches();
             initializingRosterRunId = currentRunId;
             initializingRosterCount = -1;
             stableInitializingRosterChecks = 0;
@@ -1148,12 +1212,7 @@ public sealed class Plugin : BaseUnityPlugin
                 ? 1
                 : pair.RuntimeRevision + 1;
         }
-        promotionQueries.Clear();
-        conversationReadyPromotions.Clear();
-        conversationAssessments.Clear();
-        attemptedMarriageProposalSessions.Clear();
-        activeMarriageProposalDialog = null;
-        bypassPendingMarriageProposal = false;
+        InvalidateRuntimeQueries(resumeDialog: true);
         SaveDatabase();
         Log.LogInfo(
             "Dynamic NPC Relationships disabled for run "
@@ -1168,11 +1227,9 @@ public sealed class Plugin : BaseUnityPlugin
 
         currentSave = null;
         currentRunId = "";
-        promotionQueries.Clear();
-        conversationReadyPromotions.Clear();
-        attemptedMarriageProposalSessions.Clear();
-        activeMarriageProposalDialog = null;
-        bypassPendingMarriageProposal = false;
+        saveGeneration = new object();
+        InvalidateRuntimeQueries();
+        InvalidateLookupCaches();
         initializingRosterRunId = "";
         initializingRosterCount = -1;
         stableInitializingRosterChecks = 0;
@@ -1197,6 +1254,9 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
+        if (currentDay == lastProcessedDay)
+            return;
+        lastProcessedDay = currentDay;
         int decreasePerDay = Math.Max(0, dailyScoreDecrease);
         bool changed = false;
         foreach (PairRelationshipData pair in currentSave.pairs)
@@ -1259,6 +1319,12 @@ public sealed class Plugin : BaseUnityPlugin
             if (pair.score == previousScore)
                 continue;
 
+            if (!IsPromotionDue(pair))
+            {
+                conversationReadyPromotions.Remove(pair.Id);
+                promotionConversationContexts.Remove(pair.Id);
+            }
+
             pair.lastReason = "daily inactivity";
             if (verboseLogging)
             {
@@ -1289,6 +1355,9 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
+        if (currentDay == lastProcessedDay)
+            return;
+        lastProcessedDay = currentDay;
         bool changed = false;
         foreach (PairRelationshipData pair in currentSave.pairs)
         {
@@ -1303,8 +1372,10 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void RestoreOriginalRelationshipsForDisable()
     {
-        if (currentSave == null || NeuralNPC.neuralNPCs == null)
+        if (originalRelationshipsRestored || currentSave == null || NeuralNPC.neuralNPCs == null)
             return;
+
+        originalRelationshipsRestored = true;
 
         foreach (PairRelationshipData pair in currentSave.pairs)
         {
@@ -1348,8 +1419,7 @@ public sealed class Plugin : BaseUnityPlugin
                             Pair = pair,
                             RunId = conversationRunId,
                             Revision = pair.RuntimeRevision,
-                            DialogContext = new List<NeuralNPC.DialogElement>(
-                                distinct[first].dialogElements)
+                            DialogContext = CaptureConversation(distinct[first])
                         });
                 }
             }
@@ -1371,15 +1441,15 @@ public sealed class Plugin : BaseUnityPlugin
                 || !string.Equals(
                     currentRunId, request.RunId, StringComparison.Ordinal)
                 || currentSave == null
+                || request.First == null || request.Second == null
                 || request.Pair.suspended
                 || request.Pair.tierLocked
                 || request.Pair.RuntimeRevision != request.Revision
-                || !currentSave.pairs.Contains(request.Pair))
+                || !IsCurrentPair(request.Pair))
             {
                 continue;
             }
 
-            conversationAssessmentInProgress = true;
             _ = AssessSharedConversationAsync(request);
             return;
         }
@@ -1394,7 +1464,7 @@ public sealed class Plugin : BaseUnityPlugin
         pair = null!;
         conversationRunId = "";
         RefreshSaveIdentity();
-        if (currentSave == null || string.IsNullOrWhiteSpace(currentRunId))
+        if (!pluginEnabled || currentSave == null || string.IsNullOrWhiteSpace(currentRunId))
             return false;
         if (!IsPairEnabledForCurrentSave(first, second))
             return false;
@@ -1416,9 +1486,10 @@ public sealed class Plugin : BaseUnityPlugin
                 secondNpc = secondKey,
                 originalNativeTier = (int)NPCRelationship.Acquaintance,
                 stage = DynamicRelationshipStage.Acquaintance,
-                nextReviewScore = Math.Max(1, friendReviewScore)
+                score = RelationshipRules.ClampScore(acquaintanceThreshold, MinimumScore, MaximumScore),
+                nextReviewScore = friendReviewScore
             };
-            currentSave.pairs.Add(existingPair);
+            RegisterPair(existingPair);
         }
         else if (existingPair.suspended
             || !IsPairCompatibleWithManagedState(
@@ -1439,7 +1510,9 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         pair = existingPair;
-        pair.interactionCount++;
+        // Finish yesterday before today's contact overwrites its exemption.
+        ApplyDailyScoreDecrease();
+        pair.interactionCount = RelationshipRules.IncrementCount(pair.interactionCount);
         pair.lastInteractionTurn = WorldInfoManager.Instance != null
             ? WorldInfoManager.Instance.TotalTurnCount
             : pair.lastInteractionTurn;
@@ -1463,22 +1536,26 @@ public sealed class Plugin : BaseUnityPlugin
     private async Task AssessSharedConversationAsync(
         ConversationAssessmentRequest request)
     {
+        object generation = workGeneration;
+        object work = conversationWork.Begin();
         NeuralNPC first = request.First;
         NeuralNPC second = request.Second;
         PairRelationshipData pair = request.Pair;
-        string firstName = first.GetFinalName();
-        string secondName = second.GetFinalName();
+        string firstName = pair.firstNpc;
+        string secondName = pair.secondNpc;
         try
         {
+            firstName = first.GetFinalName();
+            secondName = second.GetFinalName();
             if (InferenceServerSetupHandler.Instance == null)
             {
                 RefreshSaveIdentity();
-                if (string.Equals(
+                if (pluginEnabled && ReferenceEquals(generation, workGeneration) && string.Equals(
                         currentRunId, request.RunId,
                         StringComparison.Ordinal)
                     && currentSave != null
                     && pair.RuntimeRevision == request.Revision
-                    && currentSave.pairs.Contains(pair))
+                    && IsCurrentPair(pair))
                 {
                     pair.lastReason =
                         "shared conversation sentiment review unavailable";
@@ -1538,7 +1615,8 @@ public sealed class Plugin : BaseUnityPlugin
                     : "neutral";
 
             RefreshSaveIdentity();
-            if (!pluginEnabled
+            if (!ReferenceEquals(generation, workGeneration) || !pluginEnabled
+                || first == null || second == null
                 || !string.Equals(
                     currentRunId, request.RunId,
                     StringComparison.Ordinal)
@@ -1546,7 +1624,7 @@ public sealed class Plugin : BaseUnityPlugin
                 || pair.suspended
                 || pair.tierLocked
                 || pair.RuntimeRevision != request.Revision
-                || !currentSave.pairs.Contains(pair))
+                || !IsCurrentPair(pair))
             {
                 Log.LogInfo(
                     "Discarded stale conversation classification for "
@@ -1581,7 +1659,8 @@ public sealed class Plugin : BaseUnityPlugin
                     : "negative shared conversation",
                 hasFreshConversationContext: true,
                 countInteraction: false,
-                allowZeroDelta: true);
+                allowZeroDelta: true,
+                conversationContext: request.DialogContext);
             Log.LogInfo(
                 $"Classified the completed conversation between {firstName} "
                 + $"and {secondName} as "
@@ -1595,11 +1674,11 @@ public sealed class Plugin : BaseUnityPlugin
         catch (Exception exception)
         {
             RefreshSaveIdentity();
-            if (string.Equals(
+            if (pluginEnabled && ReferenceEquals(generation, workGeneration) && string.Equals(
                     currentRunId, request.RunId, StringComparison.Ordinal)
                 && currentSave != null
                 && pair.RuntimeRevision == request.Revision
-                && currentSave.pairs.Contains(pair))
+                && IsCurrentPair(pair))
             {
                 pair.lastReason =
                     "shared conversation sentiment review failed";
@@ -1612,10 +1691,18 @@ public sealed class Plugin : BaseUnityPlugin
         }
         finally
         {
-            conversationAssessmentInProgress = false;
-            TryStartNextConversationAssessment();
+            conversationWork.Complete(work);
         }
     }
+
+    private static List<NeuralNPC.DialogElement> CaptureConversation(NeuralNPC npc) =>
+        RelationshipRules.SnapshotCurrentConversation(npc.dialogElements,
+            element => element.speakerType == SpeakerType.NewDialogMarker,
+            element => new NeuralNPC.DialogElement(
+                element.speakerType, element.contents, element.turnCount)
+            {
+                usedNPCActions = new List<string>(element.usedNPCActions)
+            });
 
     private static async Task<bool> AskConversationYesNoAsync(
         NeuralNPC reviewer,
@@ -1666,7 +1753,10 @@ public sealed class Plugin : BaseUnityPlugin
     /// </summary>
     public static bool CanPresentNpcToPlayerProposal(NeuralNPC proposer)
     {
+        if (!ReferenceEquals(Instance, null))
+            Instance.RefreshSaveIdentity();
         if (ReferenceEquals(Instance, null)
+            || string.IsNullOrWhiteSpace(Instance.currentRunId)
             || proposer == null
             || DialogBox.Instance == null
             || !DialogBox.Instance.isOpen
@@ -1700,6 +1790,8 @@ public sealed class Plugin : BaseUnityPlugin
                 "No active Silverpine model is available.");
         }
 
+        object scope = CapturePlayerProposalScope();
+
         string proposerName = proposer.GetFinalName();
         string playerName = Player.Instance.playerName;
         string extra = string.IsNullOrWhiteSpace(additionalInstructions)
@@ -1707,7 +1799,7 @@ public sealed class Plugin : BaseUnityPlugin
             : " Additional direction: " + additionalInstructions.Trim();
         string proposal = (await proposer.AskQuestion(
             $"{proposerName} has decided to ask {playerName} to marry "
-            + $"{Player.Instance.pronouns.Him()}. Write {proposerName}'s "
+            + $"{proposer.Pronouns.Him()}. Write {proposerName}'s "
             + "sincere, in-character marriage proposal addressed directly "
             + $"to {playerName}. Base it on their actual conversation, "
             + "shared history, relationship, and personalities. Output only "
@@ -1716,6 +1808,7 @@ public sealed class Plugin : BaseUnityPlugin
             + "action." + extra,
             deterministic: false,
             takes: -1)).Trim();
+        ValidatePlayerProposalScope(scope);
         if (string.IsNullOrWhiteSpace(proposal))
         {
             throw new InvalidOperationException(
@@ -1743,6 +1836,7 @@ public sealed class Plugin : BaseUnityPlugin
                 "No active Silverpine model is available.");
         }
 
+        object scope = CapturePlayerProposalScope();
         string proposerName = proposer.GetFinalName();
         string playerName = Player.Instance.playerName;
         bool accepted = await proposer.AskYesNoCotQuestion(
@@ -1754,9 +1848,28 @@ public sealed class Plugin : BaseUnityPlugin
             + "acceptance, or a condition that does not yet commit to "
             + "marriage.",
             -2);
+        ValidatePlayerProposalScope(scope);
         InvokeProposalClassificationHooks(
             proposer, proposal, playerResponse, accepted);
+        ValidatePlayerProposalScope(scope);
         return accepted;
+    }
+
+    private static object CapturePlayerProposalScope()
+    {
+        if (ReferenceEquals(Instance, null))
+            throw new InvalidOperationException("Dynamic Relationships is not available.");
+        Instance.RefreshSaveIdentity();
+        if (string.IsNullOrWhiteSpace(Instance.currentRunId))
+            throw new InvalidOperationException("No active game run exists.");
+        return Instance.saveGeneration;
+    }
+
+    private static void ValidatePlayerProposalScope(object scope)
+    {
+        Instance.RefreshSaveIdentity();
+        if (!ReferenceEquals(scope, Instance.saveGeneration))
+            throw new OperationCanceledException("The active save changed during the player proposal.");
     }
 
     /// <summary>
@@ -1809,6 +1922,9 @@ public sealed class Plugin : BaseUnityPlugin
         string proposal,
         Func<string, Task>? responseHandler)
     {
+        object scope = CapturePlayerProposalScope();
+        NeuralNPC.DialogElement? dialogMarker = proposer.dialogElements.LastOrDefault(
+            element => element.speakerType == SpeakerType.NewDialogMarker);
         List<NeuralNPC>? multiParticipants =
             NeuralNPC.multiDialogParticipants;
         List<NeuralNPC> historyTargets = multiParticipants != null
@@ -1833,6 +1949,8 @@ public sealed class Plugin : BaseUnityPlugin
                 proposal,
                 response,
                 multiParticipants,
+                scope,
+                dialogMarker,
                 responseHandler),
             new List<UpperButtonOption>());
         InvokeProposalPresentedHooks(proposer, proposal);
@@ -1844,9 +1962,15 @@ public sealed class Plugin : BaseUnityPlugin
         string proposal,
         string response,
         List<NeuralNPC>? multiParticipants,
+        object scope,
+        NeuralNPC.DialogElement? dialogMarker,
         Func<string, Task>? responseHandler)
     {
+        if (!IsCurrentPlayerProposalDialog())
+            return;
         InvokeProposalResponseHooks(proposer, proposal, response);
+        if (!IsCurrentPlayerProposalDialog())
+            return;
         if (responseHandler != null)
         {
             try
@@ -1870,7 +1994,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
         }
 
-        if (DialogBox.Instance == null || !DialogBox.Instance.isOpen)
+        if (!IsCurrentPlayerProposalDialog())
             return;
         if (multiParticipants != null)
         {
@@ -1899,7 +2023,20 @@ public sealed class Plugin : BaseUnityPlugin
             Log.LogWarning(
                 "Could not resume Silverpine's single-NPC dialog after "
                 + "the player's proposal response: " + exception);
-            DialogBox.Instance.QueueDialogEnd();
+            if (IsCurrentPlayerProposalDialog())
+                DialogBox.Instance!.QueueDialogEnd();
+        }
+
+        bool IsCurrentPlayerProposalDialog()
+        {
+            RefreshSaveIdentity();
+            return ReferenceEquals(scope, saveGeneration)
+                && proposer != null && DialogBox.Instance != null && DialogBox.Instance.isOpen
+                && ReferenceEquals(NeuralNPC.multiDialogParticipants, multiParticipants)
+                && (multiParticipants != null ? multiParticipants.Contains(proposer)
+                    : ReferenceEquals(NeuralNPC.currentActiveDialogNeuralNPC, proposer))
+                && ReferenceEquals(dialogMarker, proposer.dialogElements.LastOrDefault(
+                    element => element.speakerType == SpeakerType.NewDialogMarker));
         }
     }
 
@@ -2222,6 +2359,7 @@ public sealed class Plugin : BaseUnityPlugin
             : pair.RuntimeRevision + 1;
         Instance.promotionQueries.Remove(pair.Id);
         Instance.conversationReadyPromotions.Remove(pair.Id);
+        Instance.promotionConversationContexts.Remove(pair.Id);
         pair.marriageProposalPending = false;
         pair.score = Math.Max(
             Instance.MinimumScore,
@@ -2301,14 +2439,15 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (ReferenceEquals(Instance, null) || first == null || second == null)
             return false;
-        if (!Instance.pluginEnabled)
-            return false;
         Instance.RefreshSaveIdentity();
         PairRelationshipData? pair = Instance.FindPair(first, second);
         if (pair == null)
             return false;
         pair.suspended = true;
         pair.marriageProposalPending = false;
+        pair.RuntimeRevision = RelationshipRules.IncrementCount(pair.RuntimeRevision);
+        Instance.conversationReadyPromotions.Remove(pair.Id);
+        Instance.promotionConversationContexts.Remove(pair.Id);
         Instance.SaveDatabase();
         Log.LogInfo(
             $"Runtime editor took control of {first.GetFinalName()} / "
@@ -2338,7 +2477,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     /// <summary>
     /// Explicitly enrolls an unlabelled symmetric Stranger or Acquaintance
-    /// pair. This is the only path that adopts a pre-existing Stranger pair.
+    /// pair that was not already enrolled during initial relationship setup.
     /// </summary>
     public static bool BeginDynamicTracking(
         NeuralNPC first,
@@ -2373,15 +2512,17 @@ public sealed class Plugin : BaseUnityPlugin
             secondNpc = secondKey,
             originalNativeTier = (int)nativeTier,
             stage = initialStage,
-            score = initialStage == DynamicRelationshipStage.Stranger
-                ? Instance.strangerThreshold
-                : 0,
+            score = RelationshipRules.ClampScore(
+                initialStage == DynamicRelationshipStage.Stranger
+                    ? Instance.strangerThreshold
+                    : Instance.acquaintanceThreshold,
+                Instance.MinimumScore, Instance.MaximumScore),
             nextReviewScore = initialStage
                 == DynamicRelationshipStage.Stranger
                     ? Instance.acquaintanceThreshold
                     : Instance.friendReviewScore
         };
-        Instance.currentSave.pairs.Add(pair);
+        Instance.RegisterPair(pair);
         ApplyManagedPairUnchecked(first, second, pair);
         Instance.SaveDatabase();
         return true;
@@ -2397,14 +2538,16 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (ReferenceEquals(Instance, null) || first == null || second == null)
             return false;
-        if (!Instance.pluginEnabled)
-            return false;
         Instance.RefreshSaveIdentity();
         PairRelationshipData? pair = Instance.FindPair(first, second);
         if (pair == null)
             return false;
         pair.suspended = false;
-        ApplyManagedPairUnchecked(first, second, pair);
+        pair.RuntimeRevision = RelationshipRules.IncrementCount(pair.RuntimeRevision);
+        if (Instance.pluginEnabled)
+            ApplyManagedPairUnchecked(first, second, pair);
+        else
+            RestoreOriginalNativeRelationship(first, second, pair);
         Instance.SaveDatabase();
         return true;
     }
@@ -2432,7 +2575,9 @@ public sealed class Plugin : BaseUnityPlugin
         }
         Instance.promotionQueries.Remove(pair.Id);
         Instance.conversationReadyPromotions.Remove(pair.Id);
+        Instance.promotionConversationContexts.Remove(pair.Id);
         Instance.currentSave.pairs.Remove(pair);
+        Instance.indexedSave = null;
         Instance.SaveDatabase();
         return true;
     }
@@ -2445,18 +2590,24 @@ public sealed class Plugin : BaseUnityPlugin
         bool hasFreshConversationContext,
         bool countInteraction = true,
         bool countsAsDailyContact = false,
-        bool allowZeroDelta = false)
+        bool allowZeroDelta = false,
+        List<NeuralNPC.DialogElement>? conversationContext = null)
     {
         if (!pluginEnabled || first == second
+            || string.IsNullOrWhiteSpace(GetNpcStorageKey(first))
+            || string.IsNullOrWhiteSpace(GetNpcStorageKey(second))
+            || string.Equals(GetNpcStorageKey(first), GetNpcStorageKey(second), StringComparison.Ordinal)
             || (delta == 0 && !allowZeroDelta))
             return false;
 
         RefreshSaveIdentity();
-        if (currentSave == null)
+        if (!pluginEnabled || currentSave == null)
             return false;
         if (!IsPairEnabledForCurrentSave(first, second))
             return false;
 
+        if (countsAsDailyContact)
+            ApplyDailyScoreDecrease();
         PairRelationshipData? pair = FindPair(first, second);
         if (pair == null)
         {
@@ -2475,9 +2626,10 @@ public sealed class Plugin : BaseUnityPlugin
                 secondNpc = secondKey,
                 originalNativeTier = (int)NPCRelationship.Acquaintance,
                 stage = DynamicRelationshipStage.Acquaintance,
-                nextReviewScore = Math.Max(1, friendReviewScore)
+                score = RelationshipRules.ClampScore(acquaintanceThreshold, MinimumScore, MaximumScore),
+                nextReviewScore = friendReviewScore
             };
-            currentSave.pairs.Add(pair);
+            RegisterPair(pair);
         }
         else if (pair.suspended
             || !IsPairCompatibleWithManagedState(
@@ -2499,7 +2651,7 @@ public sealed class Plugin : BaseUnityPlugin
             bool recordedContact = false;
             if (countInteraction)
             {
-                pair.interactionCount++;
+                pair.interactionCount = RelationshipRules.IncrementCount(pair.interactionCount);
                 recordedContact = true;
             }
             if ((countInteraction || countsAsDailyContact)
@@ -2528,11 +2680,10 @@ public sealed class Plugin : BaseUnityPlugin
             && delta < -MarriedNegativeLossCap
                 ? -MarriedNegativeLossCap
                 : delta;
-        pair.score = Math.Max(
-            MinimumScore,
-            Math.Min(MaximumScore, pair.score + appliedDelta));
+        pair.score = RelationshipRules.ClampScore(
+            (long)pair.score + appliedDelta, MinimumScore, MaximumScore);
         if (countInteraction)
-            pair.interactionCount++;
+            pair.interactionCount = RelationshipRules.IncrementCount(pair.interactionCount);
         pair.lastInteractionTurn = WorldInfoManager.Instance != null
             ? WorldInfoManager.Instance.TotalTurnCount
             : pair.lastInteractionTurn;
@@ -2546,6 +2697,11 @@ public sealed class Plugin : BaseUnityPlugin
         ApplyDeterministicTransitions(pair, first, second);
         ApplyPair(pair, tolerateUnappliedBaseState: false);
         SaveDatabase();
+        if (!IsPromotionDue(pair))
+        {
+            conversationReadyPromotions.Remove(pair.Id);
+            promotionConversationContexts.Remove(pair.Id);
+        }
 
         if (verboseLogging)
         {
@@ -2563,6 +2719,8 @@ public sealed class Plugin : BaseUnityPlugin
                     && !requirePromotionQueries)))
         {
             conversationReadyPromotions.Add(pair.Id);
+            if (conversationContext != null)
+                promotionConversationContexts[pair.Id] = conversationContext;
             TryQueueNextPromotion();
         }
         return true;
@@ -2583,7 +2741,7 @@ public sealed class Plugin : BaseUnityPlugin
                 pair, first, second,
                 WorldRelationshipKnowledgeState.Divorced);
             pair.stage = DynamicRelationshipStage.Acquaintance;
-            pair.score = acquaintanceThreshold;
+            pair.score = RelationshipRules.ClampScore(acquaintanceThreshold, MinimumScore, MaximumScore);
             pair.nextReviewScore = friendReviewScore;
             AddRelationshipMemory(
                 first, second,
@@ -2595,9 +2753,8 @@ public sealed class Plugin : BaseUnityPlugin
         {
             pair.marriageProposalPending = false;
             pair.stage = DynamicRelationshipStage.Friend;
-            pair.nextReviewScore = Math.Max(
-                loverReviewScore, pair.score +
-                Math.Max(1, deniedReviewAdditionalScore));
+            pair.nextReviewScore = RelationshipRules.NextReview(
+                loverReviewScore, pair.score, deniedReviewAdditionalScore, MaximumScore);
             AddRelationshipMemory(
                 first, second,
                 "are no longer lovers, but remain friends");
@@ -2607,9 +2764,8 @@ public sealed class Plugin : BaseUnityPlugin
             && pair.score < friendRetentionScore)
         {
             pair.stage = DynamicRelationshipStage.Acquaintance;
-            pair.nextReviewScore = Math.Max(
-                friendReviewScore, pair.score +
-                Math.Max(1, deniedReviewAdditionalScore));
+            pair.nextReviewScore = RelationshipRules.NextReview(
+                friendReviewScore, pair.score, deniedReviewAdditionalScore, MaximumScore);
             AddRelationshipMemory(
                 first, second,
                 "have grown apart and now regard each other as acquaintances");
@@ -2635,8 +2791,8 @@ public sealed class Plugin : BaseUnityPlugin
                     >= DynamicRelationshipStage.Acquaintance))
         {
             pair.stage = DynamicRelationshipStage.Acquaintance;
-            pair.nextReviewScore = Math.Max(
-                friendReviewScore, pair.score + 1);
+            pair.nextReviewScore = RelationshipRules.NextReview(
+                friendReviewScore, pair.score, 1, MaximumScore);
             AddRelationshipMemory(
                 first, second,
                 "have become acquainted");
@@ -2703,6 +2859,7 @@ public sealed class Plugin : BaseUnityPlugin
             ApplyManagedPairUnchecked(first, second, pair);
         }
         if (pair.stage == DynamicRelationshipStage.Friend
+            && allowLovers
             && pair.promotionCeilingStage
                 >= DynamicRelationshipStage.Lover
             && pair.score >= loverReviewScore)
@@ -2718,22 +2875,34 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void TryQueueNextPromotion()
     {
-        if (promotionQueryInProgress || currentSave == null
+        if (!pluginEnabled || promotionQueryInProgress || currentSave == null
             || NeuralNPC.neuralNPCs == null)
         {
             return;
         }
 
-        foreach (PairRelationshipData pair in currentSave.pairs)
+        EnsurePairIndex();
+        foreach (string id in conversationReadyPromotions.ToArray())
         {
+            if (!pairsById.TryGetValue(id, out PairRelationshipData pair))
+            {
+                conversationReadyPromotions.Remove(id);
+                promotionConversationContexts.Remove(id);
+                continue;
+            }
             if (pair.marriageProposalPending)
             {
                 conversationReadyPromotions.Remove(pair.Id);
+                promotionConversationContexts.Remove(pair.Id);
                 continue;
             }
-            if (!conversationReadyPromotions.Contains(pair.Id)
-                || !IsPromotionDue(pair)
-                || promotionQueries.Contains(pair.Id))
+            if (!IsPromotionDue(pair))
+            {
+                conversationReadyPromotions.Remove(pair.Id);
+                promotionConversationContexts.Remove(pair.Id);
+                continue;
+            }
+            if (promotionQueries.Contains(pair.Id))
                 continue;
             if (!TryResolvePair(pair, out NeuralNPC first, out NeuralNPC second))
                 continue;
@@ -2744,6 +2913,7 @@ public sealed class Plugin : BaseUnityPlugin
                 pair.lastReason = "marriage proposal pending the next "
                     + "multi-NPC conversation containing both NPCs";
                 conversationReadyPromotions.Remove(pair.Id);
+                promotionConversationContexts.Remove(pair.Id);
                 SaveDatabase();
                 Log.LogInfo(
                     $"{first.GetFinalName()} / {second.GetFinalName()} "
@@ -2754,7 +2924,6 @@ public sealed class Plugin : BaseUnityPlugin
             }
 
             promotionQueries.Add(pair.Id);
-            promotionQueryInProgress = true;
             _ = ReviewPromotionAsync(
                 pair, first, second, currentRunId);
             return;
@@ -2790,6 +2959,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (bypassPendingMarriageProposal
             || !pluginEnabled
             || promotionQueryInProgress
+            || activeMarriageProposalDialog != null
             || requestedSpeaker == null
             || NeuralNPC.multiDialogParticipants == null)
         {
@@ -2797,21 +2967,30 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RefreshSaveIdentity();
-        if (currentSave == null || string.IsNullOrWhiteSpace(currentRunId))
+        if (!pluginEnabled || currentSave == null || string.IsNullOrWhiteSpace(currentRunId))
             return false;
 
         List<NeuralNPC> participants =
             NeuralNPC.multiDialogParticipants;
-        foreach (PairRelationshipData pair in currentSave.pairs)
+        List<PairRelationshipData> candidates = new();
+        for (int i = 0; i < participants.Count - 1; i++)
+        {
+            if (participants[i] == null)
+                continue;
+            for (int j = i + 1; j < participants.Count; j++)
+            {
+                if (participants[j] == null || ReferenceEquals(participants[i], participants[j]))
+                    continue;
+                PairRelationshipData? candidate = FindPair(participants[i], participants[j]);
+                if (candidate?.marriageProposalPending == true)
+                    candidates.Add(candidate);
+            }
+        }
+        foreach (PairRelationshipData pair in candidates)
         {
             if (!pair.marriageProposalPending)
                 continue;
-            if (pair.suspended
-                || pair.tierLocked
-                || pair.promotionCeilingLocked
-                || pair.stage != DynamicRelationshipStage.Lover
-                || !allowMarriage
-                || pair.score < marriageReviewScore)
+            if (pair.stage != DynamicRelationshipStage.Lover || !IsPromotionDue(pair))
             {
                 pair.marriageProposalPending = false;
                 SaveDatabase();
@@ -2822,6 +3001,13 @@ public sealed class Plugin : BaseUnityPlugin
                 || !participants.Contains(first)
                 || !participants.Contains(second))
             {
+                continue;
+            }
+            if (!IsPairCompatibleWithManagedState(first, second, pair, false))
+            {
+                pair.suspended = true;
+                pair.marriageProposalPending = false;
+                SaveDatabase();
                 continue;
             }
             if (attemptedMarriageProposalSessions.TryGetValue(
@@ -2851,7 +3037,6 @@ public sealed class Plugin : BaseUnityPlugin
             try
             {
                 promotionQueries.Add(pair.Id);
-                promotionQueryInProgress = true;
                 activeMarriageProposalDialog = dialogContext;
                 NeuralNPC.currentActiveDialogNeuralNPC = proposer;
                 proposer.DoStartNPCMode(DialogBox.SpriteSwitchMode.Normal);
@@ -2867,7 +3052,6 @@ public sealed class Plugin : BaseUnityPlugin
             catch (Exception exception)
             {
                 promotionQueries.Remove(pair.Id);
-                promotionQueryInProgress = false;
                 activeMarriageProposalDialog = null;
                 Log.LogWarning(
                     "Could not start the pending marriage proposal for "
@@ -2958,6 +3142,10 @@ public sealed class Plugin : BaseUnityPlugin
         string reviewRunId,
         MarriageProposalDialogContext? proposalDialog = null)
     {
+        object generation = workGeneration;
+        object work = promotionWork.Begin();
+        promotionConversationContexts.TryGetValue(pair.Id,
+            out List<NeuralNPC.DialogElement>? reviewContext);
         DynamicRelationshipStage reviewedStage = pair.stage;
         int reviewRevision = pair.RuntimeRevision;
         DynamicRelationshipStage proposed = pair.stage switch
@@ -2985,11 +3173,10 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 if (InferenceServerSetupHandler.Instance == null)
                 {
-                    promotionQueries.Remove(pair.Id);
                     return;
                 }
                 marriageProposal = await GenerateMarriageProposalAsync(
-                    pair, first, second);
+                    pair, first, second, generation, reviewRevision, proposalDialog);
                 approved = marriageProposal.Accepted;
                 if (!approved)
                 {
@@ -3001,7 +3188,6 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 if (InferenceServerSetupHandler.Instance == null)
                 {
-                    promotionQueries.Remove(pair.Id);
                     return;
                 }
 
@@ -3027,7 +3213,10 @@ public sealed class Plugin : BaseUnityPlugin
                 Log.LogInfo(
                     $"Running one {pair.stage} -> {proposed} promotion "
                     + $"review for {firstName} and {secondName}.");
-                approved = await reviewer.AskYesNoCotQuestion(question, -1);
+                string result = await reviewer.AskQuestion(
+                    question + " " + NeuralNPC.GetJSONFormatPrompt(new NeuralNPC.ReasoningAnswerPair()) + ".",
+                    deterministic: false, takes: -1, targetDialogElements: reviewContext);
+                approved = APIModelHandler.HandleNoGrammarYesNoInverse(result);
             }
 
             if (!approved
@@ -3044,13 +3233,13 @@ public sealed class Plugin : BaseUnityPlugin
                     >= romanticRejectionsBeforeLockReview)
                 {
                     RefreshSaveIdentity();
-                    if (!pluginEnabled
+                    if (!ReferenceEquals(generation, workGeneration) || !pluginEnabled
                         || !string.Equals(
                             currentRunId, reviewRunId,
                             StringComparison.Ordinal)
                         || currentSave == null
                         || pair.suspended
-                        || !currentSave.pairs.Contains(pair)
+                        || !IsCurrentPair(pair)
                         || pair.RuntimeRevision != reviewRevision
                         || pair.stage != reviewedStage
                         || !IsPromotionDue(pair))
@@ -3080,7 +3269,9 @@ public sealed class Plugin : BaseUnityPlugin
                                 proposed,
                                 rejectedPursuer,
                                 rejectingPartner,
-                                rejectionCountAfterReview);
+                                rejectionCountAfterReview,
+                                marriageProposal,
+                                reviewContext);
                         viabilityReviewCompleted = true;
                     }
                     catch (Exception exception)
@@ -3097,12 +3288,12 @@ public sealed class Plugin : BaseUnityPlugin
             }
 
             RefreshSaveIdentity();
-            if (!pluginEnabled
+            if (!ReferenceEquals(generation, workGeneration) || !pluginEnabled
                 || !string.Equals(
                     currentRunId, reviewRunId, StringComparison.Ordinal)
                 || currentSave == null
                 || pair.suspended
-                || !currentSave.pairs.Contains(pair))
+                || !IsCurrentPair(pair))
             {
                 Log.LogInfo(
                     $"Discarded stale promotion result for {pair.firstNpc} / "
@@ -3168,9 +3359,9 @@ public sealed class Plugin : BaseUnityPlugin
                 pair.nextReviewScore = proposed switch
                 {
                     DynamicRelationshipStage.Friend =>
-                        Math.Max(loverReviewScore, pair.score + 1),
+                        RelationshipRules.NextReview(loverReviewScore, pair.score, 1, MaximumScore),
                     DynamicRelationshipStage.Lover =>
-                        Math.Max(marriageReviewScore, pair.score + 1),
+                        RelationshipRules.NextReview(marriageReviewScore, pair.score, 1, MaximumScore),
                     _ => MaximumScore + 1
                 };
                 AddRelationshipMemory(
@@ -3218,10 +3409,8 @@ public sealed class Plugin : BaseUnityPlugin
                 }
                 else
                 {
-                    pair.nextReviewScore = Math.Min(
-                        MaximumScore,
-                        pair.score + Math.Max(
-                            1, deniedReviewAdditionalScore));
+                    pair.nextReviewScore = RelationshipRules.NextReview(
+                        pair.score, pair.score, deniedReviewAdditionalScore, MaximumScore);
                     Log.LogInfo(
                         $"Promotion denied for {first.GetFinalName()} and "
                         + $"{second.GetFinalName()}; next review at score "
@@ -3230,9 +3419,12 @@ public sealed class Plugin : BaseUnityPlugin
             }
             SaveDatabase();
         }
+        catch (OperationCanceledException)
+        {
+            Log.LogInfo("Discarded an obsolete relationship promotion request.");
+        }
         catch (Exception exception)
         {
-            promotionQueries.Remove(pair.Id);
             Log.LogWarning(
                 $"Promotion review for {pair.firstNpc} / {pair.secondNpc} "
                 + $"failed and will be retried later: {exception}");
@@ -3240,19 +3432,13 @@ public sealed class Plugin : BaseUnityPlugin
         finally
         {
             RefreshSaveIdentity();
-            promotionQueries.Remove(pair.Id);
-            promotionQueryInProgress = false;
-            if (string.Equals(
-                    currentRunId, reviewRunId, StringComparison.Ordinal))
+            if (promotionWork.Complete(work))
             {
+                promotionQueries.Remove(pair.Id);
                 conversationReadyPromotions.Remove(pair.Id);
-                TryQueueNextPromotion();
+                promotionConversationContexts.Remove(pair.Id);
             }
-            else if (pluginEnabled)
-            {
-                TryQueueNextPromotion();
-            }
-            if (proposalDialog != null
+            if (ReferenceEquals(generation, workGeneration) && proposalDialog != null
                 && !proposalDialog.PresentationStarted)
             {
                 ResumeNativeMultiDialog(proposalDialog);
@@ -3376,7 +3562,9 @@ public sealed class Plugin : BaseUnityPlugin
         DynamicRelationshipStage proposed,
         NeuralNPC pursuer,
         NeuralNPC potentialPartner,
-        int rejectionCount)
+        int rejectionCount,
+        MarriageProposalExchange? exchange,
+        List<NeuralNPC.DialogElement>? dialogContext)
     {
         string pursuerName = pursuer.GetFinalName();
         string partnerName = potentialPartner.GetFinalName();
@@ -3388,7 +3576,10 @@ public sealed class Plugin : BaseUnityPlugin
                 + $"person has now been rejected {rejectionCount} times."
             : "They are currently friends, and a romantic relationship with "
                 + $"this person has now been rejected {rejectionCount} times.";
-        return await potentialPartner.AskYesNoCotQuestion(
+        if (exchange != null)
+            context += " The latest exact proposal was:\n" + exchange.Proposal
+                + "\nThe exact rejection response was:\n" + exchange.Response + "\n";
+        string result = await potentialPartner.AskQuestion(
             $"{context} Based on {partnerName}'s personality, boundaries, "
             + $"feelings, and actual shared history with {pursuerName}, could "
             + $"{partnerName} ever plausibly and willingly {relationship} "
@@ -3396,8 +3587,9 @@ public sealed class Plugin : BaseUnityPlugin
             + "future, not necessarily now. Answer no only if this relationship "
             + "is something they would not willingly accept even after further "
             + "positive development. Answer yes if a future acceptance remains "
-            + "plausible.",
-            -2);
+            + "plausible. " + NeuralNPC.GetJSONFormatPrompt(new NeuralNPC.ReasoningAnswerPair()) + ".",
+            deterministic: false, takes: -1, targetDialogElements: dialogContext);
+        return APIModelHandler.HandleNoGrammarYesNoInverse(result);
     }
 
     private void LockPromotionCeiling(
@@ -3429,7 +3621,10 @@ public sealed class Plugin : BaseUnityPlugin
     private async Task<MarriageProposalExchange> GenerateMarriageProposalAsync(
         PairRelationshipData pair,
         NeuralNPC first,
-        NeuralNPC second)
+        NeuralNPC second,
+        object generation,
+        int revision,
+        MarriageProposalDialogContext? dialog)
     {
         SelectRomanticDirection(
             pair, first, second,
@@ -3454,6 +3649,8 @@ public sealed class Plugin : BaseUnityPlugin
             throw new InvalidOperationException(
                 $"The model returned an empty proposal for {proposerName}.");
 
+        ValidateProposalRequest();
+
         string response = (await recipient.AskQuestion(
             $"{proposerName} has just proposed marriage to {recipientName} "
             + $"with these exact words and actions:\n\n{proposal}\n\nWrite "
@@ -3468,6 +3665,8 @@ public sealed class Plugin : BaseUnityPlugin
             throw new InvalidOperationException(
                 $"The model returned an empty proposal response for "
                 + recipientName + ".");
+
+        ValidateProposalRequest();
 
         bool accepted = await recipient.AskYesNoCotQuestion(
             $"{proposerName} proposed marriage to {recipientName}. The exact "
@@ -3487,6 +3686,16 @@ public sealed class Plugin : BaseUnityPlugin
             Response = response,
             Accepted = accepted
         };
+
+        void ValidateProposalRequest()
+        {
+            RefreshSaveIdentity();
+            if (!ReferenceEquals(generation, workGeneration) || !pluginEnabled
+                || first == null || second == null || !IsCurrentPair(pair)
+                || pair.RuntimeRevision != revision || !IsPromotionDue(pair)
+                || (dialog != null && !IsProposalDialogActive(dialog)))
+                throw new OperationCanceledException("Proposal context changed while generating it.");
+        }
     }
 
     private void RecordAndPresentMarriageProposal(
@@ -3688,6 +3897,12 @@ public sealed class Plugin : BaseUnityPlugin
         pair.firstMarriageTitle = GetMarriageTitle(first);
         pair.secondMarriageTitle = GetMarriageTitle(second);
         pair.worldKnowledgeState = state;
+        if (!ReferenceEquals(Instance, null))
+        {
+            Instance.EnsurePairIndex();
+            if (Instance.IsCurrentPair(pair))
+                Instance.knowledgePairs.Add(pair);
+        }
         pair.worldKnowledgeTurn = WorldInfoManager.Instance != null
             ? WorldInfoManager.Instance.TotalTurnCount
             : pair.worldKnowledgeTurn;
@@ -3700,6 +3915,8 @@ public sealed class Plugin : BaseUnityPlugin
             pair.worldKnowledgeAdjectives.Clear();
             pair.worldKnowledgeKeywords.Clear();
             pair.worldKnowledgeWordCloudDirty = true;
+            pair.RuntimeKnowledgeFailures = 0;
+            pair.RuntimeKnowledgeRetryAt = 0;
         }
     }
 
@@ -3796,6 +4013,41 @@ public sealed class Plugin : BaseUnityPlugin
         _ => NPCRelationship.Friend
     };
 
+    internal void ApplyEnemyRelationshipPrompt(NeuralNPC owner, ref string prompt)
+    {
+        RefreshSaveIdentity();
+        if (!pluginEnabled || owner == null)
+            return;
+        EnsurePairIndex();
+        if (!pairsByNpc.TryGetValue(GetNpcStorageKey(owner), out List<PairRelationshipData> pairs))
+            return;
+        string ownerName = owner.GetFinalName();
+        string? conversation = null;
+        foreach (PairRelationshipData pair in pairs)
+        {
+            if (pair.stage != DynamicRelationshipStage.Enemies || pair.suspended
+                || !TryResolvePair(pair, out NeuralNPC first, out NeuralNPC second)
+                || !IsPairCompatibleWithManagedState(first, second, pair, false))
+                continue;
+            NeuralNPC target = ReferenceEquals(first, owner) ? second : first;
+            string targetName = target.GetFinalName();
+            string nativeDescription = targetName + " is a stranger to " + ownerName;
+            string enemyDescription = targetName + " is the enemy of " + ownerName;
+            if (prompt.Contains(nativeDescription, StringComparison.Ordinal))
+                prompt = prompt.Replace(nativeDescription, enemyDescription);
+            else
+            {
+                conversation ??= owner.dialogElements.GetConversation(includeSystem: true, takeLast: 6);
+                if ((NeuralNPC.multiDialogParticipants?.Contains(target) == true
+                        || conversation.Contains(targetName, StringComparison.OrdinalIgnoreCase))
+                    && !prompt.Contains(enemyDescription, StringComparison.Ordinal))
+                {
+                    prompt += "\n" + enemyDescription + ".";
+                }
+            }
+        }
+    }
+
     private static void SetNativeRelationship(
         NeuralNPC owner,
         NeuralNPC target,
@@ -3889,7 +4141,11 @@ public sealed class Plugin : BaseUnityPlugin
         out NPCRelationship tier)
     {
         tier = NPCRelationship.Acquaintance;
-        if (!TryGetNativeRelationship(first, second, out NPCRelationship a)
+        if (first == second
+            || string.IsNullOrWhiteSpace(GetNpcStorageKey(first))
+            || string.IsNullOrWhiteSpace(GetNpcStorageKey(second))
+            || string.Equals(GetNpcStorageKey(first), GetNpcStorageKey(second), StringComparison.Ordinal)
+            || !TryGetNativeRelationship(first, second, out NPCRelationship a)
             || !TryGetNativeRelationship(second, first, out NPCRelationship b)
             || a != b
             || (a != NPCRelationship.Stranger
@@ -4031,11 +4287,87 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (currentSave == null)
             return null;
-        (string firstKey, string secondKey) = CreateOrderedKeys(first, second);
-        return currentSave.pairs.FirstOrDefault(pair =>
-            string.Equals(pair.firstNpc, firstKey, StringComparison.Ordinal)
-            && string.Equals(pair.secondNpc, secondKey,
-                StringComparison.Ordinal));
+        EnsurePairIndex();
+        pairsById.TryGetValue(CreatePairId(GetNpcStorageKey(first), GetNpcStorageKey(second)),
+            out PairRelationshipData? pair);
+        return pair;
+    }
+
+    private void EnsurePairIndex()
+    {
+        if (ReferenceEquals(indexedSave, currentSave)
+            && ReferenceEquals(indexedPairList, currentSave?.pairs)
+            && indexedPairCount == (currentSave?.pairs.Count ?? 0))
+            return;
+        pairsById.Clear();
+        pairsByNpc.Clear();
+        disabledPairIds.Clear();
+        disabledNpcIds.Clear();
+        knowledgePairs.Clear();
+        indexedSave = currentSave;
+        indexedPairList = currentSave?.pairs;
+        indexedPairCount = currentSave?.pairs.Count ?? 0;
+        if (currentSave == null)
+            return;
+        disabledPairIds.UnionWith(currentSave.disabledDynamicPairs);
+        disabledNpcIds.UnionWith(currentSave.disabledDynamicNpcIds);
+        foreach (PairRelationshipData pair in currentSave.pairs)
+            IndexPair(pair);
+    }
+
+    private void IndexPair(PairRelationshipData pair)
+    {
+        pairsById[pair.Id] = pair;
+        foreach (string npcId in new[] { pair.firstNpc, pair.secondNpc })
+        {
+            if (!pairsByNpc.TryGetValue(npcId, out List<PairRelationshipData> pairs))
+                pairsByNpc[npcId] = pairs = new List<PairRelationshipData>();
+            pairs.Add(pair);
+        }
+        if (pair.worldKnowledgeState != WorldRelationshipKnowledgeState.None)
+            knowledgePairs.Add(pair);
+    }
+
+    private void RegisterPair(PairRelationshipData pair)
+    {
+        if (currentSave == null)
+            return;
+        EnsurePairIndex();
+        if (pair.lastDailyDecreaseDay < 0 && WorldInfoManager.Instance != null)
+            pair.lastDailyDecreaseDay = WorldInfoManager.Instance.GetCurrentDay();
+        currentSave.pairs.Add(pair);
+        IndexPair(pair);
+        indexedPairCount = currentSave.pairs.Count;
+    }
+
+    private bool IsCurrentPair(PairRelationshipData pair)
+    {
+        EnsurePairIndex();
+        return pairsById.TryGetValue(pair.Id, out PairRelationshipData current)
+            && ReferenceEquals(current, pair);
+    }
+
+    private void EnsureNpcIndex()
+    {
+        var registry = NeuralNPC.neuralNPCs;
+        if (!npcIndexDirty && ReferenceEquals(indexedNpcRegistry, registry)
+            && indexedNpcCount == (registry?.Count ?? 0))
+            return;
+        npcsById.Clear();
+        indexedNpcRegistry = registry;
+        indexedNpcCount = registry?.Count ?? 0;
+        npcIndexDirty = false;
+        defaultRosterDirty = true;
+        if (registry == null)
+            return;
+        foreach (NeuralNPC npc in registry.Values)
+        {
+            if (npc == null)
+                continue;
+            string key = GetNpcStorageKey(npc);
+            if (!string.IsNullOrWhiteSpace(key) && !npcsById.ContainsKey(key))
+                npcsById.Add(key, npc);
+        }
     }
 
     private static (string, string) CreateOrderedKeys(
@@ -4054,12 +4386,17 @@ public sealed class Plugin : BaseUnityPlugin
             ? firstKey + "\n" + secondKey
             : secondKey + "\n" + firstKey;
 
-    private static string GetNpcStorageKey(NeuralNPC npc) =>
-        npc.IsCustomNPC()
-            ? "custom:" + npc.GetFinalName()
-            : npc.npcName.ToString();
+    private static string GetNpcStorageKey(NeuralNPC npc)
+    {
+        if (npc.IsCustomNPC())
+        {
+            string name = (npc.GetFinalName() ?? "").Trim();
+            return name.Length == 0 ? "" : "custom:" + name;
+        }
+        return npc.npcName == NPCName.None ? "" : npc.npcName.ToString();
+    }
 
-    private static bool TryResolvePair(
+    private bool TryResolvePair(
         PairRelationshipData pair,
         out NeuralNPC first,
         out NeuralNPC second)
@@ -4069,27 +4406,35 @@ public sealed class Plugin : BaseUnityPlugin
         if (NeuralNPC.neuralNPCs == null)
             return false;
 
-        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
-        {
-            if (npc == null)
-                continue;
-            string key = GetNpcStorageKey(npc);
-            if (key == pair.firstNpc)
-                first = npc;
-            else if (key == pair.secondNpc)
-                second = npc;
-        }
-        return first != null && second != null;
+        EnsureNpcIndex();
+        return npcsById.TryGetValue(pair.firstNpc, out first) && first != null
+            && npcsById.TryGetValue(pair.secondNpc, out second) && second != null
+            && NeuralNPC.neuralNPCs.TryGetValue(first.npcName, out NeuralNPC currentFirst)
+            && ReferenceEquals(currentFirst, first)
+            && NeuralNPC.neuralNPCs.TryGetValue(second.npcName, out NeuralNPC currentSecond)
+            && ReferenceEquals(currentSecond, second);
     }
 
     private void LoadDatabase()
     {
         database = new RelationshipDatabase();
         legacyRunIds.Clear();
+        unreadableRunPaths.Clear();
         legacyArchiveBlocked = false;
-        LoadPerRunFiles();
-        MigrateLegacyDatabase();
-        database.Normalize(MinimumScore, MaximumScore);
+        persistenceUnavailable = false;
+        try
+        {
+            LoadPerRunFiles();
+            MigrateLegacyDatabase();
+            // Each run and the legacy database were already normalized
+            // during loading, before accepting them over their backups.
+        }
+        catch (Exception exception)
+        {
+            persistenceUnavailable = true;
+            Logger.LogError("Relationship storage could not be read; progression and writes are disabled "
+                + "until a successful reload. Existing files were left untouched: " + exception);
+        }
     }
 
     private void LoadPerRunFiles()
@@ -4097,29 +4442,38 @@ public sealed class Plugin : BaseUnityPlugin
         if (!Directory.Exists(SavesDirectory))
             return;
 
-        foreach (string path in Directory.GetFiles(
-                     SavesDirectory, "*.json", SearchOption.TopDirectoryOnly)
-                     .OrderBy(value => value, StringComparer.Ordinal))
+        Dictionary<string, SaveRelationshipData> loaded = new(StringComparer.Ordinal);
+        IEnumerable<string> runPaths = Directory.GetFiles(
+                SavesDirectory, "*.json", SearchOption.TopDirectoryOnly)
+            .Concat(Directory.GetFiles(SavesDirectory, "*.json.bak", SearchOption.TopDirectoryOnly)
+                .Select(backup => backup.Substring(0, backup.Length - ".bak".Length)))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in runPaths
+                     .OrderByDescending(File.GetLastWriteTimeUtc)
+                     .ThenBy(value => value, StringComparer.Ordinal))
         {
             if (!TryLoadRunFile(path, out SaveRelationshipData save))
                 continue;
             if (string.IsNullOrWhiteSpace(save.runId))
             {
+                unreadableRunPaths.Add(Path.GetFullPath(path));
                 Logger.LogWarning(
                     "Ignored dynamic relationship run file without a run ID: "
                     + path);
                 continue;
             }
-            if (database.saves.Any(existing => string.Equals(
-                    existing.runId, save.runId, StringComparison.Ordinal)))
+            if (loaded.TryGetValue(save.runId, out SaveRelationshipData existing))
             {
+                if (save.RuntimeSourceWriteTimeUtc > existing.RuntimeSourceWriteTimeUtc)
+                    loaded[save.runId] = save;
                 Logger.LogWarning(
-                    "Ignored duplicate dynamic relationship run file for "
+                    "Kept the newest readable duplicate dynamic relationship data for "
                     + save.runId + ": " + path);
                 continue;
             }
-            database.saves.Add(save);
+            loaded.Add(save.runId, save);
         }
+        database.saves.AddRange(loaded.Values);
     }
 
     private bool TryLoadRunFile(
@@ -4131,9 +4485,10 @@ public sealed class Plugin : BaseUnityPlugin
         {
             save = JsonConvert.DeserializeObject<SaveRelationshipData>(
                     File.ReadAllText(path))
-                ?? new SaveRelationshipData();
+                ?? throw new InvalidDataException("The relationship run is null.");
             save.Normalize(MinimumScore, MaximumScore);
             save.RuntimeSourcePath = path;
+            save.RuntimeSourceWriteTimeUtc = File.GetLastWriteTimeUtc(path);
             return true;
         }
         catch (Exception exception)
@@ -4141,17 +4496,27 @@ public sealed class Plugin : BaseUnityPlugin
             Logger.LogError(
                 "Could not load dynamic relationship run file " + path
                 + ": " + exception);
+            if (exception is NotSupportedException)
+            {
+                unreadableRunPaths.Add(Path.GetFullPath(path));
+                return false;
+            }
             string backupPath = path + ".bak";
             try
             {
                 if (!File.Exists(backupPath))
+                {
+                    unreadableRunPaths.Add(Path.GetFullPath(path));
                     return false;
+                }
                 save =
                     JsonConvert.DeserializeObject<SaveRelationshipData>(
                         File.ReadAllText(backupPath))
-                    ?? new SaveRelationshipData();
+                    ?? throw new InvalidDataException("The relationship backup is null.");
                 save.Normalize(MinimumScore, MaximumScore);
                 save.RuntimeSourcePath = path;
+                save.RuntimeRecoveredFromBackup = true;
+                save.RuntimeSourceWriteTimeUtc = File.GetLastWriteTimeUtc(backupPath);
                 Logger.LogWarning(
                     "Recovered dynamic relationship run data from "
                     + backupPath + ".");
@@ -4159,6 +4524,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
             catch (Exception backupException)
             {
+                unreadableRunPaths.Add(Path.GetFullPath(path));
                 Logger.LogError(
                     "Could not recover dynamic relationship run backup "
                     + backupPath + ": "
@@ -4182,8 +4548,11 @@ public sealed class Plugin : BaseUnityPlugin
         {
             if (File.Exists(LegacyDatabasePath))
             {
-                legacy = JsonConvert.DeserializeObject<RelationshipDatabase>(
-                    File.ReadAllText(LegacyDatabasePath));
+                RelationshipDatabase candidate = JsonConvert.DeserializeObject<RelationshipDatabase>(
+                    File.ReadAllText(LegacyDatabasePath))
+                    ?? throw new InvalidDataException("The legacy relationship database is null.");
+                candidate.Normalize(MinimumScore, MaximumScore);
+                legacy = candidate;
             }
         }
         catch (Exception exception)
@@ -4191,14 +4560,19 @@ public sealed class Plugin : BaseUnityPlugin
             Logger.LogError(
                 "Could not read the legacy combined relationship database: "
                 + exception);
+            if (exception is NotSupportedException)
+                throw;
         }
 
         if (legacy == null && File.Exists(legacyBackupPath))
         {
             try
             {
-                legacy = JsonConvert.DeserializeObject<RelationshipDatabase>(
-                    File.ReadAllText(legacyBackupPath));
+                RelationshipDatabase candidate = JsonConvert.DeserializeObject<RelationshipDatabase>(
+                    File.ReadAllText(legacyBackupPath))
+                    ?? throw new InvalidDataException("The legacy relationship backup is null.");
+                candidate.Normalize(MinimumScore, MaximumScore);
+                legacy = candidate;
                 Logger.LogWarning(
                     "Migrating legacy relationship data from its backup file.");
             }
@@ -4210,9 +4584,9 @@ public sealed class Plugin : BaseUnityPlugin
             }
         }
         if (legacy == null)
-            return;
+            throw new InvalidDataException("Neither the legacy relationship database nor its backup could be loaded.");
 
-        legacy.Normalize(MinimumScore, MaximumScore);
+        HashSet<string> loadedRunIds = new(database.saves.Select(save => save.runId), StringComparer.Ordinal);
         foreach (SaveRelationshipData save in legacy.saves)
         {
             if (string.IsNullOrWhiteSpace(save.runId))
@@ -4224,8 +4598,7 @@ public sealed class Plugin : BaseUnityPlugin
                 continue;
             }
             legacyRunIds.Add(save.runId);
-            if (database.saves.Any(existing => string.Equals(
-                    existing.runId, save.runId, StringComparison.Ordinal)))
+            if (!loadedRunIds.Add(save.runId))
             {
                 continue;
             }
@@ -4324,31 +4697,20 @@ public sealed class Plugin : BaseUnityPlugin
 
     private bool SaveRunData(SaveRelationshipData save)
     {
-        if (string.IsNullOrWhiteSpace(save.runId))
+        if (persistenceUnavailable || string.IsNullOrWhiteSpace(save.runId))
             return false;
-        save.Normalize(MinimumScore, MaximumScore);
         string path = GetRunDataPath(save.runId, save.playerName);
-        string temporaryPath = path + ".tmp";
         string previousPath = save.RuntimeSourcePath;
         try
         {
-            Directory.CreateDirectory(SavesDirectory);
-            File.WriteAllText(
-                temporaryPath,
-                JsonConvert.SerializeObject(save, Formatting.Indented));
-            if (File.Exists(path))
-            {
-                File.Replace(
-                    temporaryPath,
-                    path,
-                    path + ".bak",
-                    ignoreMetadataErrors: true);
-            }
-            else
-            {
-                File.Move(temporaryPath, path);
-            }
+            if (unreadableRunPaths.Contains(Path.GetFullPath(path)))
+                throw new IOException("Refusing to overwrite an unreadable relationship file: " + path);
+            save.Normalize(MinimumScore, MaximumScore);
+            AtomicJsonFile.Write(path, JsonConvert.SerializeObject(save, Formatting.Indented),
+                save.RuntimeRecoveredFromBackup);
             save.RuntimeSourcePath = path;
+            save.RuntimeExpectedPath = path;
+            save.RuntimeRecoveredFromBackup = false;
             ArchivePreviousRunPath(previousPath, path);
             return true;
         }
@@ -4358,17 +4720,6 @@ public sealed class Plugin : BaseUnityPlugin
                 "Could not save dynamic relationship run " + save.runId
                 + ": " + exception);
             return false;
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(temporaryPath))
-                    File.Delete(temporaryPath);
-            }
-            catch
-            {
-            }
         }
     }
 
@@ -4450,207 +4801,6 @@ public sealed class Plugin : BaseUnityPlugin
     }
 }
 
-public enum DynamicRelationshipStage
-{
-    Enemies = -2,
-    Stranger = -1,
-    Acquaintance = 0,
-    Friend = 1,
-    Lover = 2,
-    Married = 3
-}
-
-public enum WorldRelationshipKnowledgeState
-{
-    None = 0,
-    Married = 1,
-    Divorced = 2
-}
-
-[Serializable]
-public sealed class DefaultRelationshipSettings
-{
-    public int schemaVersion = 1;
-    public List<DefaultNpcRelationshipSettings> npcs = new();
-
-    public void Normalize()
-    {
-        schemaVersion = 1;
-        npcs ??= new List<DefaultNpcRelationshipSettings>();
-        foreach (DefaultNpcRelationshipSettings npc in npcs)
-            npc.Normalize();
-        npcs = npcs
-            .Where(npc => !string.IsNullOrWhiteSpace(npc.id))
-            .GroupBy(npc => npc.id, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .OrderBy(npc => npc.id, StringComparer.Ordinal)
-            .ToList();
-    }
-}
-
-[Serializable]
-public sealed class DefaultNpcRelationshipSettings
-{
-    public string id = "";
-    public string displayName = "";
-    public bool dynamicRelationshipsEnabled = true;
-    public List<string> disabledWith = new();
-
-    public void Normalize()
-    {
-        id = (id ?? "").Trim();
-        displayName = (displayName ?? "").Trim();
-        disabledWith ??= new List<string>();
-        disabledWith = disabledWith
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    }
-}
-
-[Serializable]
-public sealed class RelationshipDatabase
-{
-    public int schemaVersion = 4;
-    public List<SaveRelationshipData> saves = new();
-
-    public void Normalize(int minimumScore, int maximumScore)
-    {
-        schemaVersion = 4;
-        saves ??= new List<SaveRelationshipData>();
-        foreach (SaveRelationshipData save in saves)
-            save.Normalize(minimumScore, maximumScore);
-    }
-}
-
-[Serializable]
-public sealed class SaveRelationshipData
-{
-    public int schemaVersion = 4;
-    public string runId = "";
-    public string playerName = "";
-    public bool enabled = true;
-    public bool defaultPolicyApplied;
-    public bool startingRelationshipsInitialized;
-    public List<string> initializedNpcIds = new();
-    public List<string> disabledDynamicPairs = new();
-    public List<PairRelationshipData> pairs = new();
-
-    [JsonIgnore]
-    internal string RuntimeSourcePath { get; set; } = "";
-
-    public void Normalize(int minimumScore, int maximumScore)
-    {
-        schemaVersion = 4;
-        runId ??= "";
-        playerName = (playerName ?? "").Trim();
-        initializedNpcIds ??= new List<string>();
-        initializedNpcIds = initializedNpcIds
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(id => id, StringComparer.Ordinal)
-            .ToList();
-        disabledDynamicPairs ??= new List<string>();
-        disabledDynamicPairs = disabledDynamicPairs
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(id => id, StringComparer.Ordinal)
-            .ToList();
-        pairs ??= new List<PairRelationshipData>();
-        foreach (PairRelationshipData pair in pairs)
-            pair.Normalize(minimumScore, maximumScore);
-    }
-}
-
-[Serializable]
-public sealed class PairRelationshipData
-{
-    public string firstNpc = "";
-    public string secondNpc = "";
-    public int originalNativeTier = (int)NPCRelationship.Acquaintance;
-    public bool originalRelationshipMissing;
-    public string originalFirstCustomName = "";
-    public string originalSecondCustomName = "";
-    public int score;
-    public DynamicRelationshipStage stage;
-    public int nextReviewScore = 30;
-    public int interactionCount;
-    public int lastInteractionTurn = -1;
-    public int lastSharedConversationDay = -1;
-    public int lastDailyDecreaseDay = -1;
-    public string lastReason = "";
-    public bool suspended;
-    public bool tierLocked;
-    public bool promotionCeilingLocked;
-    public DynamicRelationshipStage promotionCeilingStage;
-    public string promotionLockReason = "";
-    public int firstLoverRejections;
-    public int secondLoverRejections;
-    public int firstMarriageRejections;
-    public int secondMarriageRejections;
-    public bool marriageProposalPending;
-    public WorldRelationshipKnowledgeState worldKnowledgeState;
-    public int worldKnowledgeTurn = -1;
-    public string firstDisplayName = "";
-    public string secondDisplayName = "";
-    public string firstMarriageTitle = "spouse";
-    public string secondMarriageTitle = "spouse";
-    public bool worldKnowledgeWordCloudDirty;
-    public List<string> worldKnowledgeNouns = new();
-    public List<string> worldKnowledgeVerbs = new();
-    public List<string> worldKnowledgeAdjectives = new();
-    public List<string> worldKnowledgeKeywords = new();
-
-    [JsonIgnore]
-    public string Id => firstNpc + "\n" + secondNpc;
-
-    [JsonIgnore]
-    internal int RuntimeRevision { get; set; }
-
-    public void Normalize(int minimumScore, int maximumScore)
-    {
-        firstNpc ??= "";
-        secondNpc ??= "";
-        originalFirstCustomName ??= "";
-        originalSecondCustomName ??= "";
-        lastReason ??= "";
-        promotionLockReason ??= "";
-        firstDisplayName ??= "";
-        secondDisplayName ??= "";
-        firstMarriageTitle ??= "spouse";
-        secondMarriageTitle ??= "spouse";
-        worldKnowledgeNouns ??= new List<string>();
-        worldKnowledgeVerbs ??= new List<string>();
-        worldKnowledgeAdjectives ??= new List<string>();
-        worldKnowledgeKeywords ??= new List<string>();
-        if (worldKnowledgeState != WorldRelationshipKnowledgeState.None
-            && !HasCachedWorldKnowledgeCloud())
-        {
-            worldKnowledgeWordCloudDirty = true;
-        }
-        score = Math.Max(
-            minimumScore, Math.Min(maximumScore, score));
-        firstLoverRejections = Math.Max(0, firstLoverRejections);
-        secondLoverRejections = Math.Max(0, secondLoverRejections);
-        firstMarriageRejections = Math.Max(0, firstMarriageRejections);
-        secondMarriageRejections = Math.Max(0, secondMarriageRejections);
-        if (stage != DynamicRelationshipStage.Lover)
-            marriageProposalPending = false;
-        int normalizedReview = stage == DynamicRelationshipStage.Enemies
-            || stage == DynamicRelationshipStage.Stranger
-            ? Math.Max(minimumScore, nextReviewScore)
-            : Math.Max(1, nextReviewScore);
-        nextReviewScore = Math.Min(maximumScore + 1, normalizedReview);
-    }
-
-    private bool HasCachedWorldKnowledgeCloud() =>
-        worldKnowledgeNouns.Count > 0
-        || worldKnowledgeVerbs.Count > 0
-        || worldKnowledgeAdjectives.Count > 0
-        || worldKnowledgeKeywords.Count > 0;
-}
 
 internal sealed class RumorPatchState
 {
@@ -4800,5 +4950,17 @@ internal static class PublicWorldRelationshipKnowledgePatch
             Plugin.Instance.AppendPublicWorldRelationshipKnowledge(
                 npcName, deepHaystack, shallowHaystack, ref __result);
         }
+    }
+}
+
+[HarmonyPatch(typeof(NeuralNPC), "GetNPCRelationshipString")]
+internal static class EnemyRelationshipPromptPatch
+{
+    [HarmonyPostfix]
+    [HarmonyPriority(Priority.Last)]
+    private static void DescribeManagedEnemies(NeuralNPC __instance, ref string __result)
+    {
+        if (!ReferenceEquals(Plugin.Instance, null))
+            Plugin.Instance.ApplyEnemyRelationshipPrompt(__instance, ref __result);
     }
 }

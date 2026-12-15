@@ -7,7 +7,7 @@ develop persistent relationships from their actual interactions.
 
 **Development assistance:** ChatGPT
 
-**Current version:** 1.19.0
+**Current version:** 1.19.1
 
 The plugin has a hard dependency on **Modding Tools Menu 1.9.1 or later**, using
 the BepInEx identity `Saelac.Silverpine.ModdingTools`. It compiles against
@@ -85,8 +85,9 @@ so custom slot reassignment does not move relationship data to the wrong NPC.
 - Managed Acquaintances fall to Stranger at score `-20` by default.
 - Managed Strangers rise to Acquaintance at score `0` by default. This is a
   deterministic transition and never queries the model.
-- After a completed multi-NPC conversation, the Silverpine model receives the
-  completed transcript and independently answers whether each eligible NPC
+- After a completed multi-NPC conversation, the Silverpine model receives
+  a deep snapshot of only the completed conversation (not older dialog history)
+  and independently answers whether each eligible NPC
   pair's interaction was positive and whether it was negative, matching the
   base game's player-NPC relationship checks. Positive takes precedence if the
   model unusually answers yes to both. A positive result adds
@@ -128,8 +129,10 @@ so custom slot reassignment does not move relationship data to the wrong NPC.
   value is left unchanged. This prevents the newly approved tier from sitting
   directly on its threshold; automatic Friend/Lover promotions do not receive
   this query-success buffer.
-- A denied review cannot repeat until the pair earns
-  `DeniedReviewAdditionalScore` more points.
+- A denied review raises the next review threshold by
+  `DeniedReviewAdditionalScore`, clamped to the maximum score. At the score
+  cap, another completed non-neutral shared conversation is required when
+  model reviews are enabled; background polling and rumors cannot retry it.
 - Lover and Marriage rejections are counted separately for each direction. Two
   rejections of the same pursuing NPC (configured through
   `RomanticRejectionsBeforeLockReview`) cause the rejecting NPC to receive one
@@ -143,6 +146,12 @@ so custom slot reassignment does not move relationship data to the wrong NPC.
   deterministically at their configured thresholds without an LLM query.
 - Only one promotion review runs at a time.
 
+Queued promotion reviews retain the triggering conversation snapshot. Turning
+the system off or loading a save invalidates queued work and in-flight results;
+already-sent model requests cannot be recalled, but their callbacks cannot
+change the new save or release a newer request's queue lock. Multi-step NPC
+proposals recheck their save, pair, and dialog before issuing the next query.
+
 Silverpine's native `NPCRelationship` enum has no Lover member. The plugin
 therefore represents a lover as native `Friend` plus a symmetric `lover`
 custom relationship label. This makes Silverpine's existing prompt builder
@@ -150,8 +159,10 @@ describe each NPC as the other's lover without assigning the story-specific
 `Beloved_Sister` enum value.
 
 Enemy is represented as native `Stranger` plus a symmetric `enemy` custom
-relationship label. This causes the normal prompt builder to describe each NPC
-as the other's enemy. If the pair had directional custom role titles, those
+relationship label. A narrowly scoped prompt patch replaces Silverpine's
+hard-coded Stranger wording with the managed enemy title for the relevant
+NPC; it does not change unrelated authored Stranger relationships.
+If the pair had directional custom role titles, those
 titles are preserved in the save and restored when the pair rises above the
 Enemy threshold.
 
@@ -189,6 +200,10 @@ created, caches the resulting nouns, verbs, adjectives, and keywords, and ranks
 the fact against conversation context using the same deep/shallow relevance
 weighting used by ordinary knowledge. It does not regenerate the word cloud on
 every prompt or load.
+
+Failed word-cloud generation uses a bounded 5–300 second retry delay and does
+not block other pending entries. Public relationship lore is suppressed while
+an explicit editor override suspends the pair's dynamic control.
 
 If a Married pair falls below `MarriageRetentionScore`, they divorce. The
 marriage fact is removed, a public divorce fact replaces it, and a new word
@@ -237,7 +252,12 @@ When a run is first enabled, its default policy is snapshotted into that run's
 save-scoped relationship record. Disabled pairs cannot be adopted by
 conversation or rumor events, changed through the public scoring API, or
 explicitly enrolled in Runtime NPC Editor. Later edits to the defaults JSON
-apply to newly opened games and do not silently alter existing saves.
+apply to newly enabled runs and do not silently alter existing saves.
+
+New policy snapshots also retain NPC-wide exclusions in `disabledDynamicNpcIds`,
+so an excluded NPC stays excluded if another custom NPC is introduced on a
+later load. Explicit `disabledWith` identities are retained even before those
+NPCs are available. Existing saves keep their previously captured policy.
 
 ## Configuration and persistence
 
@@ -285,6 +305,13 @@ use a temporary file and atomic replacement. Each preceding valid run file is
 retained beside it with a `.bak` suffix and loaded automatically if its primary
 file cannot be parsed.
 
+Recovery preserves the last good `.bak`; an unreadable primary is retained in
+a separate `.unreadable-<id>.bak` on the next successful save. Unrecoverable
+files are not silently overwritten. If the storage directory cannot be read,
+progression and writes stop until a successful reload. Legacy unreachable
+nonterminal review scores above the maximum are repaired in memory on load
+and persisted only with the next game save.
+
 If the previous combined `relationships.json` or its backup exists, its runs
 are loaded into memory on boot. Existing per-run files take precedence. Each
 legacy-only run is written to its recognizable per-run filename only when that
@@ -306,7 +333,7 @@ reassigned, the relationship follows the named NPC and resolves its current
 slot when native relationship fields are applied.
 
 Turning `General.Enabled` off restores each managed pair's original native
-Stranger or Acquaintance state, removes only the labels owned by this plugin,
+Stranger, Acquaintance, or Friend state, restores its original custom titles,
 suppresses scoring and public relationship lore, and freezes the inactivity
 clock. Re-enabling reapplies the saved dynamic state without retroactive decay.
 This CFG value is a global master switch. Each created run JSON also stores an
@@ -403,6 +430,13 @@ Generating, presenting, and classifying through this API never changes an
 NPC-to-NPC dynamic score, the player's relationship level, titles, memories,
 or world knowledge on its own.
 
+Generation and classification throw `OperationCanceledException` if their game
+save is replaced before completion; stale classifications do not notify hooked
+mods. Response continuation also checks the original dialog session, so a late
+reply cannot resume a different conversation with the same NPC. Integrating
+plugins must apply equivalent lifetime checks inside their own asynchronous
+response handlers.
+
 ## Build
 
 Release builds are optimized and emit neither debug symbols nor a PDB. From the
@@ -426,6 +460,42 @@ The build fails with a clear error when required game references are missing.
 
 Copy `bin/Release/netstandard2.1/DynamicNPCRelationships.dll` into a folder
 under `BepInEx/plugins`.
+
+## Performance and regression checks
+
+Pair and NPC identities use cached dictionaries. Defaults are reconciled when
+the roster changes, daily decay scans once per game day, and inactive native
+relationships are restored once per activation/roster change rather than
+every second. Proposal selection checks only pairs participating in the active
+multi-dialog. Caches are invalidated on save loads and custom-NPC setup; no
+runtime NPC objects or caches are serialized.
+
+After building Release, run the regression suite with the .NET 9 SDK/runtime:
+
+```powershell
+dotnet run --project "Plugin Development/DynamicNPCRelationships/tests/RegressionTests.csproj" --configuration Release
+```
+
+For a standalone clone, provide `-p:GameRoot="C:\Path\To\Silverpine"` and pass
+the same path as the application argument after `--`. The suite tests the
+production scoring/snapshot/request-lifetime rules, JSON normalization and
+round-trips, and atomic backup recovery. It also inspects the compiled plugin
+for public API compatibility, Release optimization, and Harmony targets in the
+installed game. It does not launch the game or send model queries; visual
+proposal/dialog behavior still requires an in-game smoke test.
+
+Recommended in-game checks after updating:
+
+- Enable a fresh run, verify base/custom NPC baselines and exclusions, save,
+  then reload. Unsaved edits should disappear on reload.
+- Cross a day boundary with and without conversation/rumor contact; disable
+  progression for several days and re-enable without retroactive decay.
+- Promote a pair at the score cap, queue a marriage, open their multi-dialog,
+  and verify both spoken turns plus normal conversation continuation.
+- Reload, toggle progression, or edit/lock a pair while a model request is
+  pending; obsolete results must not change the new state.
+- Check Enemy wording, suspended marriage lore, and optional NPC-to-player
+  hooks with their integrating plugins installed.
 
 ## Credits
 
