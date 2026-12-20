@@ -10,6 +10,7 @@
     <Compile Include="../RelationshipRules.cs" Link="RelationshipRules.cs" />
     <Compile Include="../RelationshipData.cs" Link="RelationshipData.cs" />
     <Compile Include="../AtomicJsonFile.cs" Link="AtomicJsonFile.cs" />
+    <Compile Include="../RunFileLoader.cs" Link="RunFileLoader.cs" />
     <Reference Include="Newtonsoft.Json">
       <HintPath>$(GameRoot)/BepInEx/plugins/ModdingTools/Newtonsoft.Json.dll</HintPath>
     </Reference>

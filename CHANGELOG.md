@@ -2,6 +2,36 @@
 
 Developed by saelac with assistance from ChatGPT.
 
+## 1.19.3
+
+- Load full relationship data only for the selected run, except during legacy
+  migration. Stream JSON writes and keep lookup indexes intact across saves.
+  Protect newer save formats and prefer a valid primary over duplicate backups.
+- Cache NPC identities, skip ambiguous custom names, and check only new NPCs
+  against the roster during reconciliation. Retry initial application if the
+  game is not ready at the end of loading.
+- Score native and forced rumors only after the recipient receives the actual
+  rumor. Canceled checks and reaction memories do not earn points.
+- Share completed conversation snapshots between pair assessments. Require
+  clear model decisions so missing or malformed answers cannot count as
+  romantic rejections. Classify proposals using the exact exchange.
+- Cancel stale reviews and pending proposals when eligibility drops. Keep
+  unrelated model work from delaying a qualifying proposal until after a save.
+- Correct Enemy lore, keep marriage knowledge associated with the right NPC
+  when editing in reverse order, and report actual score changes after caps.
+- Respect external relationship overrides after initialization. Suspension
+  cancels queued reviews and proposals. Score-only changes no longer rewrite
+  both NPCs' native relationship entries.
+
+## 1.19.2
+
+- Fix false missing-file errors and duplicate/recovery warnings for backups
+  left behind when a run was renamed to include the player's name.
+- Prefer an existing run over a leftover backup even if the backup has a
+  newer timestamp. Genuine duplicate warnings now name the selected file.
+- Recover backup-only runs without reading a nonexistent primary. Schedule
+  repair for the next game save while keeping the last good backup intact.
+
 ## 1.19.1
 
 - Recover orphaned per-run backups and validate legacy data before accepting

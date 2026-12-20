@@ -138,14 +138,17 @@ public sealed class SaveRelationshipData
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.Ordinal).ToList();
         pairs ??= new List<PairRelationshipData>();
-        pairs.RemoveAll(pair => pair == null
-            || string.IsNullOrWhiteSpace(pair.firstNpc)
-            || string.IsNullOrWhiteSpace(pair.secondNpc)
-            || pair.firstNpc == pair.secondNpc);
-        foreach (PairRelationshipData pair in pairs)
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        pairs.RemoveAll(pair =>
+        {
+            if (pair == null || string.IsNullOrWhiteSpace(pair.firstNpc)
+                || string.IsNullOrWhiteSpace(pair.secondNpc) || pair.firstNpc == pair.secondNpc)
+                return true;
+            if (pair.firstNpc.Contains('\n') || pair.secondNpc.Contains('\n'))
+                throw new InvalidDataException("A saved NPC identity contains the pair-key separator.");
             pair.Normalize(minimumScore, maximumScore);
-        pairs = pairs.GroupBy(pair => pair.Id, StringComparer.Ordinal)
-            .Select(group => group.First()).ToList();
+            return !seen.Add(pair.Id);
+        });
         if (startingRelationshipsInitialized && pairs.Count == 0 && initializedNpcIds.Count == 0)
             startingRelationshipsInitialized = false;
     }
@@ -197,6 +200,9 @@ public sealed class PairRelationshipData
     internal int RuntimeRevision { get; set; }
 
     [JsonIgnore]
+    internal int RuntimeReviewRevision { get; set; }
+
+    [JsonIgnore]
     internal int RuntimeKnowledgeFailures { get; set; }
 
     [JsonIgnore]
@@ -238,11 +244,12 @@ public sealed class PairRelationshipData
         }
         score = Math.Max(
             minimumScore, Math.Min(maximumScore, score));
+        interactionCount = Math.Max(0, interactionCount);
         firstLoverRejections = Math.Max(0, firstLoverRejections);
         secondLoverRejections = Math.Max(0, secondLoverRejections);
         firstMarriageRejections = Math.Max(0, firstMarriageRejections);
         secondMarriageRejections = Math.Max(0, secondMarriageRejections);
-        if (stage != DynamicRelationshipStage.Lover)
+        if (stage != DynamicRelationshipStage.Lover || tierLocked || suspended || promotionCeilingLocked)
             marriageProposalPending = false;
         int reviewLimit = tierLocked || promotionCeilingLocked || stage == DynamicRelationshipStage.Married
             ? maximumScore + 1 : maximumScore;

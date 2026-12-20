@@ -16,6 +16,44 @@ void Throws<T>(Action action, string message) where T : Exception
 }
 
 // Use the production rules, not copies of their implementation.
+Check(RelationshipRules.ReadDecision("Yes!") && !RelationshipRules.ReadDecision(" no. "),
+    "Plain yes/no model answers should be recognized.");
+Check(!RelationshipRules.ReadDecision("""{"answer":"no","reasoning":"It might sound like yes"}"""),
+    "Reasoning overrode a no answer.");
+Check(RelationshipRules.ReadDecision("```json\n{\"answer\":\"YES\",\"reasoning\":\"no\"}\n```"),
+    "Fenced model answer was not recognized.");
+foreach (string unclear in new[] { "", "yes/no", "maybe", "I did not say yes", "{\"reasoning\":\"no\"}", "{\"answer\":null}" })
+    Throws<InvalidDataException>(() => RelationshipRules.ReadDecision(unclear),
+        "A missing or unclear decision counted as approval/rejection.");
+Throws<JsonReaderException>(() => RelationshipRules.ReadDecision("{\"answer\":\"yes\",\"answer\":\"no\"}"),
+    "Duplicate conflicting answer was accepted.");
+Throws<InvalidDataException>(() => RelationshipRules.ReadDecision("""{"answer":"yes","Answer":"no"}"""),
+    "Conflicting case-variant answers were accepted.");
+var memories = Enumerable.Range(0, 25).Select(_ => new object()).ToList();
+object previousMemory = memories[^1];
+Check(RelationshipRules.FirstNewMemory(memories, previousMemory) == 25,
+    "An aborted delivery counted an existing rumor.");
+memories.RemoveAt(0);
+memories.Add(new object());
+Check(RelationshipRules.FirstNewMemory(memories, previousMemory) == 24,
+    "A full native memory list hid a successful delivery.");
+memories.Add(new object());
+Check(RelationshipRules.FirstNewMemory(memories, previousMemory) == 24
+    && RelationshipRules.FirstNewMemory(memories, null) == 0
+    && RelationshipRules.FirstNewMemory(memories, new object()) == memories.Count,
+    "Rumor detection mishandled a reaction, an empty history or a replaced list.");
+Check(RelationshipRules.IsRumorDelivery("A told B: \"News\".", "A", "B", "News")
+    && RelationshipRules.IsRumorDelivery("A told B: \"News\" again.", "A", "B", "News")
+    && !RelationshipRules.IsRumorDelivery("A told B: \"News\".", "B", "A", "News")
+    && !RelationshipRules.IsRumorDelivery("A told B: \"News\".", "A", "B", "Old")
+    && !RelationshipRules.IsRumorDelivery("After hearing the rumor from A, B reacted.", "A", "B", "News"),
+    "Rumor detection missed a repeat or credited different content.");
+string strangerLore = "A: B doesn't know anyone called A.";
+string unrelatedLore = "AA: B doesn't know anyone called AA.";
+Check(RelationshipRules.CorrectEnemyLore(unrelatedLore + "\n" + strangerLore, "B", "A")
+    == unrelatedLore + "\nA: A is the enemy of B.", "Enemy correction did not preserve unrelated lore.");
+Check(RelationshipRules.CorrectEnemyLore("A note: " + strangerLore, "B", "A")
+    == "A note: " + strangerLore, "Enemy correction changed authored text.");
 Check(RelationshipRules.ClampScore((long)140 + int.MaxValue, -100, 150) == 150,
     "Positive score overflow became a negative relationship.");
 Check(RelationshipRules.ClampScore((long)-90 + int.MinValue, -100, 150) == -100,
@@ -56,9 +94,9 @@ Check(gate.Complete(newRequest) && !gate.IsBusy, "Current request did not releas
 Check(!gate.Complete(newRequest), "A completed request still owned the gate.");
 for (int i = 0; i < 100; i++)
 {
-    object pending = gate.Begin();
+    object pendingRequest = gate.Begin();
     gate.Reset();
-    Check(!gate.Complete(pending) && !gate.IsBusy, "Reset request remained live.");
+    Check(!gate.Complete(pendingRequest) && !gate.IsBusy, "Reset request remained live.");
 }
 
 var history = new List<TestDialog>
@@ -106,6 +144,24 @@ foreach (var stage in new[] { DynamicRelationshipStage.Acquaintance, DynamicRela
     Check(pair.nextReviewScore == 151, "Promotion ceiling sentinel was lost.");
 }
 var married = Pair(DynamicRelationshipStage.Married);
+var pending = Pair(DynamicRelationshipStage.Lover);
+pending.nextReviewScore = 135;
+pending.score = 135;
+pending.marriageProposalPending = true;
+Check(!RelationshipRules.ClearInvalidProposal(pending, 120) && pending.marriageProposalPending,
+    "Proposal at its retry boundary was removed.");
+pending.score--;
+Check(RelationshipRules.ClearInvalidProposal(pending, 120) && !pending.marriageProposalPending,
+    "Proposal below the retry score survived.");
+pending.score += 2;
+Check(!RelationshipRules.ClearInvalidProposal(pending, 120) && !pending.marriageProposalPending,
+    "A rumor raised the score and revived a stale proposal.");
+pending.marriageProposalPending = true;
+pending.tierLocked = true;
+Check(RelationshipRules.ClearInvalidProposal(pending, 120), "Locked pair retained its pending proposal.");
+pending.tierLocked = false;
+pending.marriageProposalPending = true;
+Check(RelationshipRules.ClearInvalidProposal(pending, 140), "Raised marriage threshold did not invalidate a proposal.");
 married.Normalize(-100, 150);
 Check(married.nextReviewScore == 151, "Terminal marriage review sentinel was lost.");
 var stranger = Pair(DynamicRelationshipStage.Stranger);
@@ -191,6 +247,120 @@ try
     Throws<IOException>(() => AtomicJsonFile.Write(blocked, "cannot replace directory", false),
         "Invalid destination did not fail.");
     Check(!Directory.GetFiles(temp).Any(file => file.Contains(".tmp-")), "Temporary writes leaked after failure.");
+
+    string runs = Directory.CreateDirectory(Path.Combine(temp, "runs")).FullName;
+    var warnings = new List<string>();
+    var errors = new List<string>();
+    var unreadable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    ICollection<SaveRelationshipData> LoadRuns()
+    {
+        warnings.Clear();
+        errors.Clear();
+        unreadable.Clear();
+        return RunFileLoader.Load(runs, -100, 150, unreadable, warnings.Add, errors.Add);
+    }
+    string Run(string id, string player) =>
+        JsonConvert.SerializeObject(new SaveRelationshipData { runId = id, playerName = player });
+    string current = Path.Combine(runs, "Player--run-id-hash.json");
+    string legacy = Path.Combine(runs, "run-id-hash.json");
+    File.WriteAllText(current, Run("run-id", "Current"));
+    File.WriteAllText(current + ".bak", Run("run-id", "Previous"));
+    File.WriteAllText(legacy + ".renamed.bak", Run("run-id", "Archived"));
+    File.WriteAllText(legacy + ".bak", Run("run-id", "Old"));
+    File.SetLastWriteTimeUtc(legacy + ".bak", File.GetLastWriteTimeUtc(current).AddDays(1));
+    var selected = LoadRuns().Single();
+    Check(selected.playerName == "Current" && !selected.RuntimeRecoveredFromBackup
+        && selected.RuntimeSourcePath == current, "Renamed run was replaced by a leftover backup.");
+    Check(warnings.Count == 0 && errors.Count == 0 && unreadable.Count == 0,
+        "An old filename generated a missing-file, duplicate or recovery diagnostic.");
+    Check(!File.Exists(legacy) && Directory.GetFiles(runs).Length == 4,
+        "Loading migrated files changed the save directory.");
+
+    string missing = Path.Combine(runs, "orphan.json");
+    File.WriteAllText(missing + ".bak", Run("orphan", "Recovered"));
+    var orphan = LoadRuns().Single(record => record.runId == "orphan");
+    Check(orphan.RuntimeSourcePath == missing && orphan.RuntimeRecoveredFromBackup && !File.Exists(missing),
+        "Backup-only run was lost or restored before a game save.");
+    Check(errors.Count == 0 && warnings.Count == 1 && warnings[0].Contains(missing + ".bak"),
+        "Backup-only recovery must log only the actual backup used.");
+    AtomicJsonFile.Write(missing, JsonConvert.SerializeObject(orphan), orphan.RuntimeRecoveredFromBackup);
+    Check(LoadRuns().Count == 2 && warnings.Count == 0 && errors.Count == 0
+        && File.ReadAllText(missing + ".bak") == Run("orphan", "Recovered"),
+        "After repair the loader repeated recovery or changed the backup.");
+
+    string duplicate = Path.Combine(runs, "duplicate.json");
+    File.WriteAllText(duplicate, Run("run-id", "Another"));
+    File.SetLastWriteTimeUtc(duplicate, File.GetLastWriteTimeUtc(current).AddDays(-1));
+    Check(LoadRuns().Single(record => record.runId == "run-id").playerName == "Current"
+        && warnings.Count == 1 && warnings[0].EndsWith(current) && errors.Count == 0,
+        "Duplicate warning failed to name the selected file.");
+    File.SetLastWriteTimeUtc(duplicate, File.GetLastWriteTimeUtc(current).AddDays(1));
+    Check(LoadRuns().Single(record => record.runId == "run-id").playerName == "Another"
+        && warnings.Count == 1 && warnings[0].EndsWith(duplicate), "Newer primary was not selected.");
+
+    string damaged = Path.Combine(runs, "damaged.json");
+    File.WriteAllText(damaged, "not-json");
+    File.WriteAllText(damaged + ".bak", Run("damaged", "Safe"));
+    Check(LoadRuns().Single(record => record.runId == "damaged").RuntimeRecoveredFromBackup
+        && errors.Count == 1 && errors[0].Contains(damaged) && warnings.Any(w => w.Contains(damaged + ".bak"))
+        && !unreadable.Contains(damaged), "A genuine parse error was hidden or its valid backup was ignored.");
+    File.WriteAllText(damaged, "{\"schemaVersion\":99,\"runId\":\"damaged\"}");
+    Check(!LoadRuns().Any(record => record.runId == "damaged") && unreadable.Contains(damaged)
+        && errors.Count == 1, "An unsupported primary was downgraded to its older backup.");
+
+    var filtered = Directory.CreateDirectory(Path.Combine(temp, "filtered")).FullName;
+    ICollection<SaveRelationshipData> LoadActive(string id)
+    {
+        unreadable.Clear();
+        errors.Clear();
+        warnings.Clear();
+        return RunFileLoader.LoadForRun(filtered, -100, 150, unreadable, warnings.Add, errors.Add, id);
+    }
+    string active = Path.Combine(filtered, "active.json");
+    string inactive = Path.Combine(filtered, "inactive.json");
+    string orphanPath = Path.Combine(filtered, "old-active.json");
+    File.WriteAllText(inactive, "{\"runId\":\"inactive\",\"pairs\": [bad]}");
+    File.WriteAllText(orphanPath + ".bak", "obsolete-not-json");
+    AtomicJsonFile.WriteRun(active, save);
+    var loadedActive = LoadActive(save.runId).Single();
+    Check(loadedActive.runId == save.runId && loadedActive.pairs.Count == 1
+        && loadedActive.pairs[0].secondNpc == "custom:Test NPC" && errors.Count == 0 && warnings.Count == 0,
+        "Active-run load parsed unrelated pair data or obsolete backups.");
+    Check(!File.ReadAllText(active).Contains("Runtime") && File.ReadAllText(active).Contains("\n"),
+        "Streamed JSON leaked transient state or lost formatting.");
+    Check(unreadable.Contains(inactive) && !unreadable.Contains(active),
+        "The save destination of another run was not protected.");
+    File.WriteAllText(orphanPath + ".bak", Run("orphan", "OnlyBackup"));
+    Check(LoadActive("orphan").Single().RuntimeRecoveredFromBackup && errors.Count == 0,
+        "Filtering prevented orphan recovery.");
+    Check(LoadActive("not-present").Count == 0 && errors.Count == 0 && warnings.Count == 0,
+        "Filtering unexpectedly loaded a different run.");
+    File.WriteAllText(active, "{\"pairs\":[],\"nested\":{\"runId\":\"wrong\"},\"runId\":\"active\"}",
+        new System.Text.UTF8Encoding(true));
+    Check(LoadActive("active").Single().runId == "active" && errors.Count == 0,
+        "Streamed reader mishandled a BOM or nested/reordered metadata.");
+    File.WriteAllText(active + ".bak", Run("active", "LastGood"));
+    File.WriteAllText(active, "{\"runId\":\"active\",bad}");
+    var repaired = LoadActive("active").Single();
+    Check(repaired.RuntimeRecoveredFromBackup && repaired.playerName == "LastGood" && errors.Count == 1,
+        "Active-run backup recovery did not validate the whole file.");
+    AtomicJsonFile.WriteRun(active, repaired);
+    Check(File.ReadAllText(active + ".bak") == Run("active", "LastGood")
+        && !LoadActive("active").Single().RuntimeRecoveredFromBackup,
+        "Streamed recovery clobbered the good backup.");
+    File.WriteAllText(inactive, Run("active", "Primary"));
+    File.WriteAllText(active, "corrupt");
+    File.SetLastWriteTimeUtc(active + ".bak", DateTime.UtcNow.AddDays(1));
+    Check(LoadActive("active").Single().playerName == "Primary",
+        "A newer backup displaced a readable duplicate primary.");
+    File.WriteAllText(active, """{"schemaVersion":99,"runId":"active"}""");
+    Throws<NotSupportedException>(() => LoadActive("active"),
+        "An older duplicate downgraded a newer relationship schema.");
+    Throws<NotSupportedException>(() => RunFileLoader.LoadForRun(filtered, -100, 150, new(),
+        warnings.Add, errors.Add, "active", includeOtherRuns: true),
+        "Legacy migration could downgrade the active run.");
+    Check(LoadActive("orphan").Single().playerName == "OnlyBackup",
+        "A future schema blocked unrelated runs.");
 }
 finally
 {
@@ -264,6 +434,41 @@ Check(Calls("CaptureConversation").Any(call => call.Name == "SnapshotCurrentConv
 Check(!Calls("SaveDatabase").Any(call => call.DeclaringType.Namespace == "System.IO"),
     "A normal relationship mutation started writing to disk.");
 Check(Calls("SaveRunData").Any(call => call.DeclaringType.Name == "AtomicJsonFile"), "Run saves bypassed atomic persistence.");
+Check(Calls("LoadPerRunFiles").Any(call => call.DeclaringType.Name == "RunFileLoader"),
+    "Plugin bypassed the tested run loader.");
+Check(!Calls("Awake").Any(call => call.Name == "LoadDatabase")
+    && Calls("RefreshSaveIdentity").Any(call => call.Name == "LoadDatabase"),
+    "Run files must be loaded on save binding, not menu startup.");
+Check(Calls("SaveRunData").Any(call => call.Name == "WriteRun")
+    && !Calls("SaveRunData").Any(call => call.Name == "Normalize" || call.Name == "SerializeObject"),
+    "Saving must stream without rebuilding all pair lists.");
+Check(Calls("AddInteraction").Any(call => call.Name == "ClearInvalidProposal")
+    && Calls("ApplyDailyScoreDecrease").Any(call => call.Name == "InvalidatePromotion"),
+    "Stale promotion eligibility not cleared.");
+Check(Calls("SuspendPair").Any(call => call.Name == "InvalidatePromotion")
+    && Calls("NotifyExternalRelationshipOverride").Any(call => call.Name == "SuspendPair")
+    && pluginType.Methods.Single(m => m.Name == "SuspendPair").Body.Instructions
+        .Any(i => i.OpCode.Code == Mono.Cecil.Cil.Code.Stfld && i.Operand is FieldReference field
+            && field.Name == "marriageProposalPending"),
+    "External overrides left a pending proposal or review live.");
+foreach (string name in new[] { "PrepareSharedConversationAssessment", "AddInteraction", "SetDynamicRelationshipState" })
+    Check(Calls(name).Any(call => call.Name == "SuspendPair")
+        && pluginType.Methods.Single(m => m.Name == name).Body.Instructions
+            .Any(i => i.Operand is FieldReference field && field.Name == "nativeApplyPending"),
+        "Managed pair changes must respect runtime overrides: " + name);
+Check(Calls("AppendPublicWorldRelationshipKnowledge").Any(call => call.Name == "CorrectEnemyLore"),
+    "Missing correction for native unknown-person lore.");
+Check(plugin.GetType("DynamicNPCRelationships.RumorDeliveryPatch").Methods.Single(method => method.Name == "CaptureDelivery")
+    .Body.Instructions.Any(i => i.Operand is MethodReference method && method.Name == "get_ShouldObserveRumors"),
+    "Rumor patch lost its early disabled guard.");
+Check(game.GetType("NeuralNPC").Fields.Any(f => f.Name == "thingsThatHappened"
+    && f.FieldType.FullName == "System.Collections.Generic.List`1<NeuralNPC/AdvancedMemoryElement>"),
+    "The native recipient memory list no longer matches the rumor observer.");
+Check(plugin.GetType("DynamicNPCRelationships.RumorDeliveryPatch").Methods.Single(method => method.Name == "RecordDelivery")
+    .Body.Instructions.Any(i => i.Operand is MethodReference method && method.Name == "IsRumorDelivery"),
+    "Rumor delivery detection no longer checks the actual recipient memory.");
+Check(Calls("NeedsRecognizableRunPath").Any(call => call.Name == "get_RuntimeRecoveredFromBackup"),
+    "Recovered runs are not scheduled for repair at the next game save.");
 Check(Calls("AddInteraction").Any(call => call.Name == "ClampScore"), "Scoring bypassed overflow-safe clamping.");
 foreach (string method in new[] { "PrepareSharedConversationAssessment", "AddInteraction", "BeginDynamicTracking" })
     Check(Calls(method).Any(call => call.Name == "get_acquaintanceThreshold")

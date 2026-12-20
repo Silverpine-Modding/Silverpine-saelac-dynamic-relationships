@@ -7,7 +7,7 @@ develop persistent relationships from their actual interactions.
 
 **Development assistance:** ChatGPT
 
-**Current version:** 1.19.1
+**Current version:** 1.19.3
 
 The plugin has a hard dependency on **Modding Tools Menu 1.9.1 or later**, using
 the BepInEx identity `Saelac.Silverpine.ModdingTools`. It compiles against
@@ -76,6 +76,8 @@ plugin suspends that pair instead of fighting the external override.
 
 Base NPCs use their stable `NPCName`. Custom NPCs use their final custom name,
 so custom slot reassignment does not move relationship data to the wrong NPC.
+If multiple NPCs have the same storage identity, none of those NPCs are
+matched until the ambiguity is resolved.
 
 ## Progression
 
@@ -99,7 +101,9 @@ so custom slot reassignment does not move relationship data to the wrong NPC.
   preventing overlapping results from being applied out of order. A configured
   gain or loss of zero remains zero while the conversation still counts.
 - A successfully delivered NPC rumor adds `RumorExchangeGain` and counts as
-  daily contact even when that configured gain is zero.
+  daily contact even when that configured gain is zero. The recipient must
+  actually receive the rumor in memory. This includes forced deliveries from
+  Custom Rumors, but not canceled attempts or the recipient's reaction.
 - At each in-game day boundary, Enemy, Stranger, Acquaintance, and Friend pairs lose
   `DailyScoreDecrease` for each completed day in which they shared neither a
   conversation nor a successfully delivered rumor. This decrease stops at the
@@ -151,6 +155,10 @@ the system off or loading a save invalidates queued work and in-flight results;
 already-sent model requests cannot be recalled, but their callbacks cannot
 change the new save or release a newer request's queue lock. Multi-step NPC
 proposals recheck their save, pair, and dialog before issuing the next query.
+Falling below the required score cancels a pending proposal. A rumor cannot
+re-arm it; the pair must qualify through a new shared conversation.
+Models must supply a clear yes/no decision, either directly or in the JSON
+`answer` field. A malformed decision is a failed check, not a rejection.
 
 Silverpine's native `NPCRelationship` enum has no Lover member. The plugin
 therefore represents a lover as native `Friend` plus a symmetric `lover`
@@ -299,21 +307,27 @@ menu therefore cannot create an empty relationship run file. Relationship
 changes remain live in memory and mark the active run dirty, but the JSON is
 created or replaced only after Silverpine successfully saves the game. Loading,
 conversing, toggling settings, or editing a relationship without then saving the
-game cannot alter the on-disk run JSON. Loading a game reloads the database, so
+game cannot alter the on-disk run JSON. Loading a game reloads that run, so
 unsaved relationship changes are discarded with the unsaved game state. Writes
 use a temporary file and atomic replacement. Each preceding valid run file is
 retained beside it with a `.bak` suffix and loaded automatically if its primary
-file cannot be parsed.
+file cannot be parsed. Backups left under a previous player name or the old
+run-ID-only filename cannot replace a readable active run, even if copied
+more recently. If only a backup survives, the plugin reads it directly and
+recreates the primary on the next game save, not during loading.
 
 Recovery preserves the last good `.bak`; an unreadable primary is retained in
 a separate `.unreadable-<id>.bak` on the next successful save. Unrecoverable
-files are not silently overwritten. If the storage directory cannot be read,
+files are not silently overwritten. If the storage directory cannot be read
+or the active run uses a newer, unsupported relationship schema,
 progression and writes stop until a successful reload. Legacy unreachable
 nonterminal review scores above the maximum are repaired in memory on load
 and persisted only with the next game save.
 
-If the previous combined `relationships.json` or its backup exists, its runs
-are loaded into memory on boot. Existing per-run files take precedence. Each
+Normally the plugin checks the run ID in each file and reads full pair data
+only for the active run. If the previous combined `relationships.json` or its
+backup exists, the plugin loads all runs when binding to a game so it can
+verify migration. Existing per-run files take precedence. Each
 legacy-only run is written to its recognizable per-run filename only when that
 run is loaded and the player saves the game. After every legacy entry is safely
 present in a run file, both legacy inputs are renamed to migrated backup files
@@ -411,6 +425,10 @@ optional public hooks that another BepInEx plugin can use to implement them:
   classification with the proposer, exact proposal, exact player response, and
   final acceptance boolean.
 
+If the classifier returns no valid decision, the standalone classification
+task faults. The combined path logs the failure and resumes the active dialog
+without sending a fabricated rejection to the callback or event.
+
 ```csharp
 string proposal = await DynamicNPCRelationships.Plugin
     .GenerateNpcToPlayerProposalAsync(npc);
@@ -478,8 +496,9 @@ dotnet run --project "Plugin Development/DynamicNPCRelationships/tests/Regressio
 
 For a standalone clone, provide `-p:GameRoot="C:\Path\To\Silverpine"` and pass
 the same path as the application argument after `--`. The suite tests the
-production scoring/snapshot/request-lifetime rules, JSON normalization and
-round-trips, and atomic backup recovery. It also inspects the compiled plugin
+production scoring, decision parsing, rumor matching, conversation snapshots,
+request lifetime, run selection, JSON round-trips, and atomic backup recovery.
+It also inspects the compiled plugin
 for public API compatibility, Release optimization, and Harmony targets in the
 installed game. It does not launch the game or send model queries; visual
 proposal/dialog behavior still requires an in-game smoke test.
